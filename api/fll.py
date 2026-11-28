@@ -59,7 +59,7 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 ID_RE = re.compile(r"^[a-f0-9]{8}$")
 AVAIL = {"yes", "maybe", "no"}
-PARENTS = {"mother": "Mother", "father": "Father"}
+PARENTS = {"mother": "Mother", "father": "Father", "self": "Self"}
 VOLUNTEER_KINDS = {"snacks", "present"}
 EVENT_TYPES = {"meeting", "zoo", "fundraiser", "team_visit", "outreach", "competition", "other"}
 MAX_MEETINGS = 120
@@ -791,12 +791,15 @@ class handler(BaseHTTPRequestHandler):
     def _parent(self):
         parent = self.body.get("parent")
         if parent not in PARENTS:
-            raise ApiError(400, "Tell us if you are the mother or father first.")
+            raise ApiError(400, "Tell us if you are the mother, father or the student first.")
         return PARENTS[parent]
 
     def _signer(self, username):
         """(role label, parent's saved name) for stamping an answer: ("Mother", "Priya")."""
         by = self._parent()
+        if self.body.get("parent") == "self":
+            user = self._get_json("user:" + username) or {}
+            return by, user.get("name", "")
         names = self._get_json("team:parents:" + username) or {}
         return by, names.get(self.body.get("parent"), "")
 
@@ -1043,6 +1046,8 @@ class handler(BaseHTTPRequestHandler):
         """Kid login: {meetingId, kind: snacks|present, join: bool, parent}."""
         sess, user = self._require("kid")
         by, name = self._signer(sess["u"])
+        if by == "Self":
+            raise ApiError(403, "Volunteer sign-ups are for parents.")
         meeting = self._meeting(self.body.get("meetingId"))
         kind = self.body.get("kind")
         if kind not in VOLUNTEER_KINDS:
@@ -1078,7 +1083,8 @@ class handler(BaseHTTPRequestHandler):
     def team_parent(self):
         """Kid login: remember the parents' names for this child: {parent: mother|father, name}."""
         sess, _ = self._require("kid")
-        self._parent()
+        if self._parent() == "Self":
+            raise ApiError(400, "Pick Mother or Father to save a parent's name.")
         name = clean_text(self.body.get("name"), 40)
         if not name:
             raise ApiError(400, "Type your name.")
