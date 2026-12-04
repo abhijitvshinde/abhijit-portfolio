@@ -923,7 +923,8 @@ class handler(BaseHTTPRequestHandler):
                 })
         out["kids"] = kids
         out["mentors"] = self._get_json("team:mentors") or []
-        out["notifyEmails"] = self._notify_emails()
+        out["parentEmails"] = self._parent_emails()
+        out["notifyEmails"] = self._get_json("team:notify_emails") or []
         out["canEmail"] = bool(os.environ.get("RESEND_API_KEY", "").strip())
         self._send(200, out)
 
@@ -1202,7 +1203,8 @@ class handler(BaseHTTPRequestHandler):
     # --- parent emails about sessions (sent through Resend)
 
     def team_emails(self):
-        """Coach: {emails: [..]} replaces the parent email list."""
+        """Coach: {emails: [..]} replaces the extra email list (the PARENT_EMAILS parents are
+        always emailed as well)."""
         self._require("coach")
         raw = self.body.get("emails")
         if not isinstance(raw, list):
@@ -1223,14 +1225,19 @@ class handler(BaseHTTPRequestHandler):
         self._set_json("team:notify_emails", emails)
         self._send(200, {"ok": True, "emails": emails})
 
-    def _notify_emails(self):
-        """The coach's saved list, or until one is saved, PARENT_EMAILS from the environment
-        (kept out of the public repo)."""
-        saved = self._get_json("team:notify_emails")
-        if saved is not None:
-            return saved
+    def _parent_emails(self):
+        """PARENT_EMAILS from the environment (kept out of the public repo): always emailed."""
         raw = re.split(r"[\s,;]+", os.environ.get("PARENT_EMAILS", ""))
         return [e for e in raw if e and EMAIL_RE.match(e)][:MAX_NOTIFY_EMAILS]
+
+    def _notify_emails(self):
+        """Everyone who gets session emails: the parent list plus the coach's extra emails."""
+        out, seen = [], set()
+        for e in self._parent_emails() + (self._get_json("team:notify_emails") or []):
+            if e.lower() not in seen:
+                seen.add(e.lower())
+                out.append(e)
+        return out[:MAX_NOTIFY_EMAILS]
 
     def team_email_test(self):
         """Coach: {to} sends a sample session email to that one address (not to parents)."""
