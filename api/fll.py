@@ -91,6 +91,7 @@ TEAM_HUB_URL = "https://www.mechanicalmasters67741.com/team-hub.html"
 EMAIL_RE = re.compile(r"^[^@\s<>,;\"]{1,64}@[A-Za-z0-9.-]{1,180}\.[A-Za-z]{2,24}$")
 MAX_NOTIFY_EMAILS = 100
 REMIND_DAYS = 21
+MAX_PARENT_ADDED = 60
 
 # team chat
 CHAT_DEFAULT_CHANNELS = [
@@ -551,6 +552,8 @@ class handler(BaseHTTPRequestHandler):
                 ("POST", "team_email_test"): self.team_email_test,
                 ("POST", "team_reminder"): self.team_reminder,
                 ("POST", "team_email_kids"): self.team_email_kids,
+                ("POST", "team_my_email"): self.team_my_email,
+                ("POST", "team_parent_email_remove"): self.team_parent_email_remove,
                 ("GET", "reminder_cron"): self.reminder_cron,
                 ("GET", "chat_sync"): self.chat_sync,
                 ("GET", "chat_channel"): self.chat_channel,
@@ -1041,6 +1044,7 @@ class handler(BaseHTTPRequestHandler):
                 "away": self._get_json("team:away:" + sess["u"]) or [],
                 "parents": self._get_json("team:parents:" + sess["u"]) or {},
             }
+            out["emailChoices"] = self._email_choices(sess["u"])
             posts = self._get_json("pm:posts") or []
             out["captain"] = any(p["username"] == sess["u"] and p["area"] == "all" for p in posts)
             if out["captain"]:
@@ -1069,6 +1073,7 @@ class handler(BaseHTTPRequestHandler):
         out["mentors"] = self._get_json("team:mentors") or []
         out["parentEmails"] = self._parent_emails()
         out["emailKids"] = self._get_json("team:email_kids") or {}
+        out["parentAdded"] = self._get_json("team:parent_emails_added") or []
         out["reminder"] = self._get_json("team:reminder") or {"weekday": -1}
         out["notifyEmails"] = self._get_json("team:notify_emails") or []
         out["canEmail"] = bool(os.environ.get("RESEND_API_KEY", "").strip())
@@ -1372,9 +1377,88 @@ class handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True, "emails": emails})
 
     def _parent_emails(self):
-        """PARENT_EMAILS from the environment (kept out of the public repo): always emailed."""
+        """Always emailed: PARENT_EMAILS from the environment (kept out of the public repo)
+        plus emails parents added themselves in Team Corner."""
         raw = re.split(r"[\s,;]+", os.environ.get("PARENT_EMAILS", ""))
-        return [e for e in raw if e and EMAIL_RE.match(e)][:MAX_NOTIFY_EMAILS]
+        out, seen = [], set()
+        for e in [e for e in raw if e and EMAIL_RE.match(e)] + (self._get_json("team:parent_emails_added") or []):
+            if e.lower() not in seen:
+                seen.add(e.lower())
+                out.append(e)
+        return out[:MAX_NOTIFY_EMAILS]
+
+    @staticmethod
+    def _email_id(email):
+        return hashlib.sha256(("fll-email:" + email.lower()).encode()).hexdigest()[:12]
+
+    @staticmethod
+    def _mask_email(email):
+        user, _, domain = email.partition("@")
+        return user[:2] + "*" * max(3, min(6, len(user) - 2)) + "@" + domain
+
+    def _email_choices(self, kid_u):
+        """For a family: the parent list with addresses partly hidden, marked if theirs."""
+        mapping = self._get_json("team:email_kids") or {}
+        out = []
+        for e in self._parent_emails():
+            owner = mapping.get(e.lower())
+            out.append({"id": self._email_id(e), "masked": self._mask_email(e),
+                        "mine": owner == kid_u, "taken": bool(owner) and owner != kid_u})
+        return out
+
+    def team_my_email(self):
+        """Kid login used by a parent: {op: pick | unpick, id} or {op: add, email}.
+        Links a parent email to this child (for the personal reminder); add also puts a new
+        email on the permanent parent list."""
+        sess, user = self._require("kid")
+        if self._parent() == "Self":
+            raise ApiError(403, "Ask a parent to do this part.")
+        kid_u = sess["u"]
+        mapping = self._get_json("team:email_kids") or {}
+        op = self.body.get("op")
+        if op in ("pick", "unpick"):
+            email = next((e for e in self._parent_emails() if self._email_id(e) == self.body.get("id")), None)
+            if not email:
+                raise ApiError(404, "That email is no longer on the list.")
+            owner = mapping.get(email.lower())
+            if op == "pick":
+                if owner and owner != kid_u:
+                    raise ApiError(409, "That email is already linked to another child. Ask the coach if it's yours.")
+                mapping[email.lower()] = kid_u
+            else:
+                if owner != kid_u:
+                    raise ApiError(400, "That email isn't linked to " + user["name"] + ".")
+                mapping.pop(email.lower(), None)
+        elif op == "add":
+            email = str(self.body.get("email") or "").strip()
+            if len(email) > 254 or not EMAIL_RE.match(email):
+                raise ApiError(400, "That doesn't look like an email address.")
+            existing = {e.lower() for e in self._parent_emails()}
+            if email.lower() not in existing:
+                added = self._get_json("team:parent_emails_added") or []
+                if len(added) >= MAX_PARENT_ADDED:
+                    raise ApiError(400, "The parent list is full. Ask the coach.")
+                added.append(email)
+                self._set_json("team:parent_emails_added", added)
+            owner = mapping.get(email.lower())
+            if owner and owner != kid_u:
+                raise ApiError(409, "That email is already linked to another child. Ask the coach if it's yours.")
+            mapping[email.lower()] = kid_u
+        else:
+            raise ApiError(400, "Bad request.")
+        self._set_json("team:email_kids", mapping)
+        self._send(200, {"ok": True, "emailChoices": self._email_choices(kid_u)})
+
+    def team_parent_email_remove(self):
+        """Coach: {email} takes a parent-added email off the permanent list."""
+        self._require("coach")
+        email = str(self.body.get("email") or "").lower()
+        added = [e for e in (self._get_json("team:parent_emails_added") or []) if e.lower() != email]
+        self._set_json("team:parent_emails_added", added)
+        mapping = self._get_json("team:email_kids") or {}
+        mapping.pop(email, None)
+        self._set_json("team:email_kids", mapping)
+        self._send(200, {"ok": True, "parentEmails": self._parent_emails(), "parentAdded": added, "emailKids": mapping})
 
     def _notify_emails(self):
         """Everyone who gets session emails: the parent list plus the coach's extra emails."""
