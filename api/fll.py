@@ -12,6 +12,8 @@ One endpoint, routed by ?action=...
            team_meeting, team_mentor (POST, coach; captains may add sessions and edit their own)
            team_public (GET, no login: calendar with counts only, no names)
   Coach  : team_emails (POST {emails: [...]}) = parent email list for session notices
+  Chat   : chat_sync, chat_channel, chat_thread, chat_members, chat_img, chat_mentions, chat_search (GET);
+           chat_post, chat_edit (POST; kids, mentors, coach); chat_admin (POST coach)
   Mentor : (login set by the coach via team_mentor op=login) team (GET), mentor_avail, mentor_away,
            hours (GET/POST: their volunteer-hours sheet). Coach: hours (GET all), hours_decide.
 
@@ -88,6 +90,29 @@ TEAM_PAGE_URL = "https://www.abhijitvshinde.com/fll-team.html"
 TEAM_HUB_URL = "https://www.mechanicalmasters67741.com/team-hub.html"
 EMAIL_RE = re.compile(r"^[^@\s<>,;\"]{1,64}@[A-Za-z0-9.-]{1,180}\.[A-Za-z]{2,24}$")
 MAX_NOTIFY_EMAILS = 100
+
+# team chat
+CHAT_DEFAULT_CHANNELS = [
+    {"id": "general", "name": "general", "topic": "Anything about the team"},
+    {"id": "announce", "name": "announcements", "topic": "News from the coach and mentors", "readonly": True},
+    {"id": "robot", "name": "robot-game", "topic": "Robot runs, missions, attachments and code"},
+    {"id": "project", "name": "innovation-project", "topic": "Our BIOGLOW innovation project"},
+    {"id": "random", "name": "random", "topic": "Fun stuff (keep it kind!)"},
+]
+CHAT_EMOJI = ["👍", "❤️", "😂", "🎉", "😮", "🤖",
+              "🔥", "✅", "👀", "🙌"]
+CHAT_MAX_TEXT = 2000
+CHAT_MAX_IMG = 240_000        # data: URL characters (the page shrinks photos first)
+CHAT_PAGE = 80                # newest top-level messages sent per channel
+CHAT_KEEP = 1000              # top-level messages kept per channel
+CHAT_TTL = 365 * 86400
+CHAT_IMG_TTL = 180 * 86400
+CHAT_POLL_MAX = 6
+CHAT_PINS_MAX = 20
+CHAT_MENTIONS_KEEP = 30
+CHAT_SEARCH_MAX = 40
+CHAT_RATE_PER_MIN = 20
+CHAT_MAX_CHANNELS = 15
 NOTIFY_FROM_DEFAULT = "Mechanical Masters <team@mechanicalmasters67741.com>"
 
 
@@ -215,6 +240,22 @@ class FileStore:
                 res = before - len(s)
             elif op == "SMEMBERS":
                 res = list(db["sets"].get(args[0], []))
+            elif op == "RPUSH":
+                lst = db.setdefault("lists", {}).setdefault(args[0], [])
+                lst.extend(str(a) for a in args[1:])
+                res = len(lst)
+            elif op in ("LRANGE", "LTRIM"):
+                lst = db.setdefault("lists", {}).get(args[0], [])
+                n = len(lst)
+                start, stop = int(args[1]), int(args[2])
+                start = max(0, start + n if start < 0 else start)
+                stop = stop + n if stop < 0 else stop
+                part = lst[start:stop + 1]
+                if op == "LRANGE":
+                    res = part
+                else:
+                    db["lists"][args[0]] = part
+                    res = "OK"
             else:
                 raise StoreError("unsupported op " + op)
             self._save(db)
@@ -422,6 +463,17 @@ class handler(BaseHTTPRequestHandler):
                 ("POST", "team_meeting"): self.team_meeting,
                 ("POST", "team_emails"): self.team_emails,
                 ("POST", "team_email_test"): self.team_email_test,
+                ("GET", "chat_sync"): self.chat_sync,
+                ("GET", "chat_channel"): self.chat_channel,
+                ("GET", "chat_thread"): self.chat_thread,
+                ("GET", "chat_members"): self.chat_members,
+                ("GET", "chat_img"): self.chat_img,
+                ("GET", "chat_mentions"): self.chat_mentions,
+                ("GET", "chat_search"): self.chat_search,
+                ("GET", "chat_admin_state"): self.chat_admin_state,
+                ("POST", "chat_post"): self.chat_post,
+                ("POST", "chat_edit"): self.chat_edit,
+                ("POST", "chat_admin"): self.chat_admin,
                 ("POST", "team_mentor"): self.team_mentor,
                 ("POST", "mentor_avail"): self.mentor_avail,
                 ("POST", "mentor_away"): self.mentor_away,
@@ -1475,6 +1527,365 @@ class handler(BaseHTTPRequestHandler):
         entry["decidedAt"] = int(time.time()) if status != "pending" else None
         self._set_json(key, hours)
         self._send(200, {"ok": True, "hours": hours})
+
+    # --- team chat (fll-chat.html): Slack-style channels for kids, coach and mentors.
+    #
+    # No private messages: everything is in channels the whole team (and the coach) can read.
+    # Storage (all under PREFIX):
+    #   chat:seq            INCR counter -> message ids (monotonic, so "newer" = bigger id)
+    #   chat:m:<id>         message JSON (expires after a year)
+    #   chat:ch:<ch>        list of top-level message ids in a channel (last CHAT_KEEP kept)
+    #   chat:th:<root>      list of reply ids in a thread
+    #   chat:rev:<ch>       INCR on every change in the channel (clients poll these cheaply)
+    #   chat:last:<ch>      id of the newest message (for unread dots)
+    #   chat:pins:<ch>      JSON list of pinned ids
+    #   chat:img:<id>       photo as a data: URL (expires after 180 days)
+    #   chat:menc:<user>    mention counter, chat:men:<user> list of recent mention ids
+    #   chat:channels       JSON list of channels, chat:muted set of muted kid usernames
+
+    def _chat_actor(self):
+        """(role, username, display name, extra) for the logged-in kid, mentor or coach."""
+        if self._role() == "mentor":
+            sess, mentor = self._require("mentor")
+            return {"role": "mentor", "u": sess["u"], "name": mentor["name"]}
+        sess, user = self._require("any")
+        if user is None:
+            return {"role": "coach", "u": "coach", "name": "Coach"}
+        return {"role": "kid", "u": sess["u"], "name": user["name"]}
+
+    def _chat_channels(self):
+        chans = self._get_json("chat:channels")
+        if chans is None:
+            chans = [dict(c) for c in CHAT_DEFAULT_CHANNELS]
+            self._set_json("chat:channels", chans)
+        return chans
+
+    def _chat_channel(self, ch_id, actor=None, posting=False):
+        ch = next((c for c in self._chat_channels() if c["id"] == ch_id), None)
+        if not ch or ch.get("archived"):
+            raise ApiError(404, "That channel doesn't exist.")
+        if posting and actor:
+            if ch.get("readonly") and actor["role"] == "kid":
+                raise ApiError(403, "Only the coach and mentors post in #" + ch["name"] + ". You can react with emoji.")
+            if actor["role"] == "kid" and actor["u"] in (self.store.cmd("SMEMBERS", PREFIX + "chat:muted") or []):
+                raise ApiError(403, "The coach has paused your chat for now.")
+        return ch
+
+    def _chat_text(self, value, limit=CHAT_MAX_TEXT):
+        if not isinstance(value, str):
+            return ""
+        value = re.sub(r"[\x00-\x09\x0b-\x1f\x7f]", " ", value).strip()
+        value = re.sub(r"\n{4,}", "\n\n\n", value)
+        return value[:limit]
+
+    def _chat_msgs(self, ids):
+        ids = [i for i in ids if i]
+        if not ids:
+            return []
+        raw = self.store.cmd("MGET", *[PREFIX + "chat:m:" + str(i) for i in ids])
+        return [json.loads(r) for r in raw if r]
+
+    def _chat_msg(self, msg_id):
+        try:
+            msg_id = int(msg_id)
+        except (TypeError, ValueError):
+            raise ApiError(400, "Bad message.")
+        msg = self._get_json("chat:m:%d" % msg_id)
+        if not msg:
+            raise ApiError(404, "That message no longer exists.")
+        return msg
+
+    def _chat_save(self, msg):
+        self.store.cmd("SET", PREFIX + "chat:m:%d" % msg["id"], json.dumps(msg), "EX", CHAT_TTL)
+
+    def _chat_bump(self, ch_id):
+        self.store.cmd("INCR", PREFIX + "chat:rev:" + ch_id)
+
+    def _chat_can_moderate(self, actor):
+        return actor["role"] in ("coach", "mentor")
+
+    def _chat_can_pin(self, actor):
+        if actor["role"] in ("coach", "mentor"):
+            return True
+        posts = self._get_json("pm:posts") or []
+        return any(p["username"] == actor["u"] and p["area"] == "all" for p in posts)
+
+    def _chat_members(self):
+        """Everyone who can be @mentioned: [{u, name, role}]."""
+        out = [{"u": "coach", "name": "Coach", "role": "coach"}]
+        names = self._team_members()
+        if names:
+            raw = self.store.cmd("MGET", *[PREFIX + "user:" + n for n in names])
+            out += [{"u": n, "name": json.loads(r)["name"], "role": "kid"} for n, r in zip(names, raw) if r]
+        for m in self._get_json("team:mentors") or []:
+            if m.get("login"):
+                out.append({"u": m["login"], "name": m["name"], "role": "mentor"})
+        return out
+
+    def chat_sync(self):
+        """GET: cheap poll. Channel list with change counters and newest ids, plus my mention count."""
+        actor = self._chat_actor()
+        chans = [c for c in self._chat_channels() if not c.get("archived")]
+        keys = [PREFIX + "chat:rev:" + c["id"] for c in chans] + [PREFIX + "chat:last:" + c["id"] for c in chans]
+        keys.append(PREFIX + "chat:menc:" + actor["u"])
+        raw = self.store.cmd("MGET", *keys)
+        n = len(chans)
+        self._send(200, {
+            "me": dict(actor, canModerate=self._chat_can_moderate(actor)),
+            "channels": [dict(c, rev=int(raw[i] or 0), last=int(raw[n + i] or 0)) for i, c in enumerate(chans)],
+            "mentions": int(raw[2 * n] or 0),
+        })
+
+    def chat_channel(self):
+        """GET ?ch=<id>: the newest messages of a channel and its pinned messages."""
+        actor = self._chat_actor()
+        ch = self._chat_channel(self.query.get("ch"))
+        ids = self.store.cmd("LRANGE", PREFIX + "chat:ch:" + ch["id"], -CHAT_PAGE, -1) or []
+        pins = self._get_json("chat:pins:" + ch["id"]) or []
+        msgs = self._chat_msgs(ids)
+        pinned = self._chat_msgs(pins)
+        self._send(200, {"channel": ch, "messages": msgs, "pinned": pinned,
+                         "canPin": self._chat_can_pin(actor), "me": actor["u"]})
+
+    def chat_thread(self):
+        """GET ?id=<root>: a message and all its replies."""
+        self._chat_actor()
+        root = self._chat_msg(self.query.get("id"))
+        ids = self.store.cmd("LRANGE", PREFIX + "chat:th:%d" % root["id"], 0, -1) or []
+        self._send(200, {"root": root, "replies": self._chat_msgs(ids)})
+
+    def chat_members(self):
+        self._chat_actor()
+        self._send(200, {"members": self._chat_members()})
+
+    def chat_img(self):
+        """GET ?id=<message id>: the photo as a data: URL."""
+        self._chat_actor()
+        msg = self._chat_msg(self.query.get("id"))
+        data = self.store.cmd("GET", PREFIX + "chat:img:%d" % msg["id"]) if msg.get("img") else None
+        if not data:
+            raise ApiError(404, "That photo is no longer available.")
+        self._send(200, {"data": data})
+
+    def chat_mentions(self):
+        """GET: recent messages that @mention me."""
+        actor = self._chat_actor()
+        ids = self.store.cmd("LRANGE", PREFIX + "chat:men:" + actor["u"], 0, -1) or []
+        msgs = [m for m in self._chat_msgs(list(reversed(ids))) if not m.get("deleted")]
+        self._send(200, {"messages": msgs})
+
+    def chat_search(self):
+        """GET ?q=words: newest matching messages (text and poll questions) across channels."""
+        self._chat_actor()
+        words = [w for w in (self.query.get("q") or "").lower().split() if w][:5]
+        if not words:
+            raise ApiError(400, "Type something to search for.")
+        hits = []
+        for ch in self._chat_channels():
+            ids = self.store.cmd("LRANGE", PREFIX + "chat:ch:" + ch["id"], 0, -1) or []
+            roots = self._chat_msgs(ids)
+            reply_ids = []
+            for r in roots:
+                if r.get("replies"):
+                    reply_ids += self.store.cmd("LRANGE", PREFIX + "chat:th:%d" % r["id"], 0, -1) or []
+            for m in roots + self._chat_msgs(reply_ids):
+                if m.get("deleted"):
+                    continue
+                hay = (m.get("text", "") + " " + (m.get("poll") or {}).get("q", "") + " " + m.get("name", "")).lower()
+                if all(w in hay for w in words):
+                    hits.append(m)
+        hits.sort(key=lambda m: -m["id"])
+        self._send(200, {"messages": hits[:CHAT_SEARCH_MAX]})
+
+    def chat_post(self):
+        """POST {ch, text, parent?, img?, poll?: {q, options:[...]}}: a new message or thread reply."""
+        actor = self._chat_actor()
+        ch = self._chat_channel(self.body.get("ch"), actor, posting=True)
+        rl = PREFIX + "chat:rl:" + actor["u"]
+        sent = int(self.store.cmd("INCR", rl) or 0)
+        if sent == 1:
+            self.store.cmd("EXPIRE", rl, 60)
+        if sent > CHAT_RATE_PER_MIN:
+            raise ApiError(429, "Slow down a little! Try again in a minute.")
+        text = self._chat_text(self.body.get("text"))
+        img = self.body.get("img")
+        poll = self.body.get("poll")
+        parent = None
+        if self.body.get("parent"):
+            parent = self._chat_msg(self.body.get("parent"))
+            if parent.get("ch") != ch["id"] or parent.get("parent"):
+                raise ApiError(400, "Bad thread.")
+        msg = {"ch": ch["id"], "u": actor["u"], "name": actor["name"], "role": actor["role"],
+               "text": text, "ts": int(time.time()), "reactions": {}}
+        if img is not None:
+            if not (isinstance(img, str) and re.match(r"^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$", img)):
+                raise ApiError(400, "That photo couldn't be read. Try a JPG or PNG.")
+            if len(img) > CHAT_MAX_IMG:
+                raise ApiError(413, "That photo is too big.")
+            msg["img"] = True
+        if poll is not None:
+            if parent:
+                raise ApiError(400, "Polls go in the channel, not in a thread.")
+            if not isinstance(poll, dict):
+                raise ApiError(400, "Bad poll.")
+            q = self._chat_text(poll.get("q"), 200)
+            opts = [self._chat_text(o, 80) for o in (poll.get("options") or []) if isinstance(o, str)]
+            opts = [o for o in opts if o][:CHAT_POLL_MAX]
+            if not q or len(opts) < 2:
+                raise ApiError(400, "A poll needs a question and at least 2 choices.")
+            msg["poll"] = {"q": q, "options": [{"t": o, "votes": []} for o in opts]}
+        if not (text or img or poll):
+            raise ApiError(400, "Type a message first.")
+        msg["id"] = int(self.store.cmd("INCR", PREFIX + "chat:seq"))
+        if img:
+            self.store.cmd("SET", PREFIX + "chat:img:%d" % msg["id"], img, "EX", CHAT_IMG_TTL)
+        if parent:
+            msg["parent"] = parent["id"]
+            self._chat_save(msg)
+            self.store.cmd("RPUSH", PREFIX + "chat:th:%d" % parent["id"], msg["id"])
+            parent["replies"] = int(parent.get("replies", 0)) + 1
+            parent["lastReply"] = msg["ts"]
+            people = parent.get("replyBy") or []
+            if actor["name"] not in people:
+                parent["replyBy"] = (people + [actor["name"]])[-5:]
+            self._chat_save(parent)
+        else:
+            self._chat_save(msg)
+            key = PREFIX + "chat:ch:" + ch["id"]
+            self.store.cmd("RPUSH", key, msg["id"])
+            self.store.cmd("LTRIM", key, -CHAT_KEEP, -1)
+            self.store.cmd("SET", PREFIX + "chat:last:" + ch["id"], msg["id"])
+        # @mentions (only people on the team; never yourself)
+        handles = {h.lower() for h in re.findall(r"@([A-Za-z0-9_.-]{2,24})", text)}
+        if handles:
+            members = {m["u"].lower() for m in self._chat_members()}
+            everyone = "here" in handles or "team" in handles
+            if everyone and actor["role"] == "kid":
+                everyone = False  # only coach / mentors can ping everyone
+            targets = members if everyone else (handles & members)
+            for u in sorted(targets - {actor["u"].lower()}):
+                self.store.cmd("INCR", PREFIX + "chat:menc:" + u)
+                self.store.cmd("RPUSH", PREFIX + "chat:men:" + u, msg["id"])
+                self.store.cmd("LTRIM", PREFIX + "chat:men:" + u, -CHAT_MENTIONS_KEEP, -1)
+        self._chat_bump(ch["id"])
+        self._send(200, {"ok": True, "message": msg})
+
+    def chat_edit(self):
+        """POST {id, op: edit (text) | delete | react (emoji) | vote (option) | pin | unpin}."""
+        actor = self._chat_actor()
+        msg = self._chat_msg(self.body.get("id"))
+        ch = self._chat_channel(msg["ch"])
+        op = self.body.get("op")
+        mine = msg["u"] == actor["u"]
+        if msg.get("deleted") and op != "unpin":
+            raise ApiError(400, "That message was deleted.")
+        if op == "edit":
+            if not mine:
+                raise ApiError(403, "You can only edit your own messages.")
+            text = self._chat_text(self.body.get("text"))
+            if not text and not msg.get("img") and not msg.get("poll"):
+                raise ApiError(400, "Type a message, or delete it instead.")
+            msg["text"] = text
+            msg["edited"] = int(time.time())
+        elif op == "delete":
+            if not (mine or self._chat_can_moderate(actor)):
+                raise ApiError(403, "You can only delete your own messages.")
+            if msg.get("img"):
+                self.store.cmd("DEL", PREFIX + "chat:img:%d" % msg["id"])
+            msg.update({"deleted": True, "text": "", "img": False, "poll": None, "reactions": {},
+                        "deletedBy": "" if mine else actor["name"]})
+        elif op == "react":
+            emoji = self.body.get("emoji")
+            if emoji not in CHAT_EMOJI:
+                raise ApiError(400, "Pick one of the emoji.")
+            who = msg.setdefault("reactions", {}).setdefault(emoji, [])
+            if actor["u"] in who:
+                who.remove(actor["u"])
+            else:
+                who.append(actor["u"])
+            if not who:
+                del msg["reactions"][emoji]
+        elif op == "vote":
+            poll = msg.get("poll")
+            if not poll:
+                raise ApiError(400, "That message has no poll.")
+            try:
+                k = int(self.body.get("option"))
+                opt = poll["options"][k]
+            except (TypeError, ValueError, IndexError):
+                raise ApiError(400, "Pick a choice.")
+            had = actor["u"] in opt["votes"]
+            for o in poll["options"]:
+                if actor["u"] in o["votes"]:
+                    o["votes"].remove(actor["u"])
+            if not had:
+                opt["votes"].append(actor["u"])
+        elif op in ("pin", "unpin"):
+            if not self._chat_can_pin(actor):
+                raise ApiError(403, "Only the coach, mentors and captains can pin messages.")
+            if msg.get("parent"):
+                raise ApiError(400, "Pin the first message of the thread instead.")
+            pins = [p for p in (self._get_json("chat:pins:" + ch["id"]) or []) if p != msg["id"]]
+            if op == "pin":
+                pins = ([msg["id"]] + pins)[:CHAT_PINS_MAX]
+            self._set_json("chat:pins:" + ch["id"], pins)
+            msg["pinned"] = op == "pin"
+        else:
+            raise ApiError(400, "Bad request.")
+        self._chat_save(msg)
+        if msg.get("parent") and op == "delete":
+            root = self._get_json("chat:m:%d" % msg["parent"])
+            if root:
+                root["replies"] = max(0, int(root.get("replies", 1)) - 1)
+                self._chat_save(root)
+        self._chat_bump(ch["id"])
+        self._send(200, {"ok": True, "message": msg})
+
+    def chat_admin(self):
+        """Coach: {op: add_channel (name, topic, readonly) | edit_channel (id, name, topic, readonly)
+        | archive_channel (id) | mute (u) | unmute (u)}. GET-free; the coach sees mutes in chat_admin_state."""
+        self._require("coach")
+        op = self.body.get("op")
+        chans = self._chat_channels()
+        if op in ("add_channel", "edit_channel"):
+            name = re.sub(r"[^a-z0-9-]+", "-", clean_text(self.body.get("name"), 30).lower()).strip("-")
+            if not name:
+                raise ApiError(400, "Type a channel name, e.g. robot-runs.")
+            if any(c["name"] == name and c["id"] != self.body.get("id") and not c.get("archived") for c in chans):
+                raise ApiError(409, "There's already a #" + name + " channel.")
+            if op == "add_channel":
+                if len([c for c in chans if not c.get("archived")]) >= CHAT_MAX_CHANNELS:
+                    raise ApiError(400, "Too many channels. Archive one first.")
+                ch = {"id": secrets.token_hex(4)}
+                chans.append(ch)
+            else:
+                ch = next((c for c in chans if c["id"] == self.body.get("id")), None)
+                if not ch:
+                    raise ApiError(404, "That channel doesn't exist.")
+            ch.update({"name": name, "topic": clean_text(self.body.get("topic"), 120),
+                       "readonly": bool(self.body.get("readonly"))})
+            self._set_json("chat:channels", chans)
+        elif op == "archive_channel":
+            ch = next((c for c in chans if c["id"] == self.body.get("id")), None)
+            if not ch:
+                raise ApiError(404, "That channel doesn't exist.")
+            if len([c for c in chans if not c.get("archived")]) <= 1:
+                raise ApiError(400, "Keep at least one channel.")
+            ch["archived"] = True
+            self._set_json("chat:channels", chans)
+        elif op in ("mute", "unmute"):
+            u = clean_text(self.body.get("u"), 40).lower()
+            if u not in self._team_members():
+                raise ApiError(400, "Pick a team member.")
+            self.store.cmd("SADD" if op == "mute" else "SREM", PREFIX + "chat:muted", u)
+        else:
+            raise ApiError(400, "Bad request.")
+        self._send(200, {"ok": True, "channels": [c for c in chans if not c.get("archived")],
+                         "muted": self.store.cmd("SMEMBERS", PREFIX + "chat:muted") or []})
+
+    def chat_admin_state(self):
+        self._require("coach")
+        self._send(200, {"muted": self.store.cmd("SMEMBERS", PREFIX + "chat:muted") or []})
 
     # --- project board (fll-projects.html): posts (team roles) and tasks with a timeline
     #
