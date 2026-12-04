@@ -20,6 +20,7 @@ Required environment variables (set in Vercel -> Project -> Settings -> Environm
   ADMIN_PASSWORD      coach password
   RESEND_API_KEY      optional; Resend key for emailing parents about new / confirmed /
                       cancelled sessions (NOTIFY_FROM overrides the sender address)
+  PARENT_EMAILS       optional; default parent email list (used until the coach saves one)
   SESSION_SECRET      optional; long random string used to sign login cookies. If unset,
                       a key is derived from the Redis token (which is already secret).
   KV_REST_API_URL / KV_REST_API_TOKEN   (added automatically by the Upstash Redis integration;
@@ -921,7 +922,7 @@ class handler(BaseHTTPRequestHandler):
                 })
         out["kids"] = kids
         out["mentors"] = self._get_json("team:mentors") or []
-        out["notifyEmails"] = self._get_json("team:notify_emails") or []
+        out["notifyEmails"] = self._notify_emails()
         out["canEmail"] = bool(os.environ.get("RESEND_API_KEY", "").strip())
         self._send(200, out)
 
@@ -1221,11 +1222,20 @@ class handler(BaseHTTPRequestHandler):
         self._set_json("team:notify_emails", emails)
         self._send(200, {"ok": True, "emails": emails})
 
+    def _notify_emails(self):
+        """The coach's saved list, or until one is saved, PARENT_EMAILS from the environment
+        (kept out of the public repo)."""
+        saved = self._get_json("team:notify_emails")
+        if saved is not None:
+            return saved
+        raw = re.split(r"[\s,;]+", os.environ.get("PARENT_EMAILS", ""))
+        return [e for e in raw if e and EMAIL_RE.match(e)][:MAX_NOTIFY_EMAILS]
+
     def _notify_parents(self, m, kind, by):
         """Email every parent on the list about a session. Returns {sent} or {error}; never raises,
         so a mail problem never loses the saved session."""
         key = os.environ.get("RESEND_API_KEY", "").strip()
-        emails = self._get_json("team:notify_emails") or []
+        emails = self._notify_emails()
         if not key:
             return {"error": "Email is not set up yet (no RESEND_API_KEY)."}
         if not emails:
