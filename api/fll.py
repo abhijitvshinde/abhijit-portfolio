@@ -1334,7 +1334,7 @@ class handler(BaseHTTPRequestHandler):
             lines.append("Place: " + m["place"])
         if m.get("note"):
             lines.append("Note: " + m["note"])
-        lines += ["", ("Added by " if kind == "new" else "Updated by ") + by + ".",
+        lines += ["", {"new": "Added by ", "scheduled": "Confirmed by ", "cancelled": "Cancelled by "}.get(kind, "Updated by ") + by + ".",
                   "See all sessions and answer for your child: " + TEAM_HUB_URL, "",
                   "Mechanical Masters, FIRST LEGO League team #67741",
                   "You get these emails because the coach added you to the parent list. "
@@ -1610,6 +1610,27 @@ class handler(BaseHTTPRequestHandler):
         posts = self._get_json("pm:posts") or []
         return any(p["username"] == actor["u"] and p["area"] == "all" for p in posts)
 
+    def _chat_can_plan(self, actor):
+        """Coach, Captain or Vice Captain (project-board post with area "all")."""
+        if actor["role"] == "coach":
+            return True
+        if actor["role"] != "kid":
+            return False
+        posts = self._get_json("pm:posts") or []
+        return any(p["username"] == actor["u"] and p["area"] == "all" for p in posts)
+
+    def _slot_label(self, date, start, end):
+        import datetime
+        d = datetime.date.fromisoformat(date)
+
+        def t12(t):
+            hh, mm = map(int, t.split(":"))
+            return "%d:%02d %s" % ((hh - 1) % 12 + 1, mm, "AM" if hh < 12 else "PM")
+        label = d.strftime("%a %b ") + str(d.day)
+        if start:
+            label += ", " + t12(start) + ("\u2013" + t12(end) if end else "")
+        return label
+
     def _chat_members(self):
         """Everyone who can be @mentioned: [{u, name, role}]."""
         out = [{"u": "coach", "name": "Coach", "role": "coach"}]
@@ -1631,7 +1652,7 @@ class handler(BaseHTTPRequestHandler):
         raw = self.store.cmd("MGET", *keys)
         n = len(chans)
         self._send(200, {
-            "me": dict(actor, canModerate=self._chat_can_moderate(actor)),
+            "me": dict(actor, canModerate=self._chat_can_moderate(actor), canPlan=self._chat_can_plan(actor)),
             "channels": [dict(c, rev=int(raw[i] or 0), last=int(raw[n + i] or 0)) for i, c in enumerate(chans)],
             "mentions": int(raw[2 * n] or 0),
         })
@@ -1729,11 +1750,40 @@ class handler(BaseHTTPRequestHandler):
             if not isinstance(poll, dict):
                 raise ApiError(400, "Bad poll.")
             q = self._chat_text(poll.get("q"), 200)
-            opts = [self._chat_text(o, 80) for o in (poll.get("options") or []) if isinstance(o, str)]
-            opts = [o for o in opts if o][:CHAT_POLL_MAX]
-            if not q or len(opts) < 2:
-                raise ApiError(400, "A poll needs a question and at least 2 choices.")
-            msg["poll"] = {"q": q, "options": [{"t": o, "votes": []} for o in opts]}
+            session = poll.get("session")
+            if session is not None:
+                # Session poll: choices are dates/times for a team session; the coach or a captain
+                # later confirms the winner, which adds it to Team Corner and emails parents.
+                if not self._chat_can_plan(actor):
+                    raise ApiError(403, "Only the coach, captain or vice captain can start a session poll.")
+                if not isinstance(session, dict):
+                    raise ApiError(400, "Bad session poll.")
+                kind = session.get("type") or "meeting"
+                if kind not in EVENT_TYPES:
+                    raise ApiError(400, "Unknown activity type.")
+                slots = []
+                for o in (poll.get("options") or [])[:CHAT_POLL_MAX]:
+                    if not isinstance(o, dict):
+                        raise ApiError(400, "Bad choice.")
+                    date = self._date(o.get("date"))
+                    start, end = self._time(o.get("start")), self._time(o.get("end"))
+                    if start and end and end <= start:
+                        raise ApiError(400, "Each end time must be after its start time.")
+                    slots.append({"t": self._slot_label(date, start, end), "date": date, "start": start,
+                                  "end": end, "votes": []})
+                if len(slots) < 2:
+                    raise ApiError(400, "Add at least 2 dates to choose from.")
+                title = clean_text(session.get("title"), 60)
+                q = q or "When should we have our next " + (title or "team session") + "?"
+                msg["poll"] = {"q": q, "options": slots, "session": {
+                    "type": kind, "title": title, "place": clean_text(session.get("place"), 60),
+                    "note": clean_text(session.get("note"), 120)}}
+            else:
+                opts = [self._chat_text(o, 80) for o in (poll.get("options") or []) if isinstance(o, str)]
+                opts = [o for o in opts if o][:CHAT_POLL_MAX]
+                if not q or len(opts) < 2:
+                    raise ApiError(400, "A poll needs a question and at least 2 choices.")
+                msg["poll"] = {"q": q, "options": [{"t": o, "votes": []} for o in opts]}
         if not (text or img or poll):
             raise ApiError(400, "Type a message first.")
         msg["id"] = int(self.store.cmd("INCR", PREFIX + "chat:seq"))
@@ -1809,6 +1859,8 @@ class handler(BaseHTTPRequestHandler):
             poll = msg.get("poll")
             if not poll:
                 raise ApiError(400, "That message has no poll.")
+            if poll.get("decided"):
+                raise ApiError(400, "This poll is closed: the session is already confirmed.")
             try:
                 k = int(self.body.get("option"))
                 opt = poll["options"][k]
@@ -1820,6 +1872,36 @@ class handler(BaseHTTPRequestHandler):
                     o["votes"].remove(actor["u"])
             if not had:
                 opt["votes"].append(actor["u"])
+        elif op == "decide":
+            poll = msg.get("poll") or {}
+            if not poll.get("session"):
+                raise ApiError(400, "That isn't a session poll.")
+            if not self._chat_can_plan(actor):
+                raise ApiError(403, "Only the coach, captain or vice captain can confirm the session.")
+            if poll.get("decided"):
+                raise ApiError(400, "This session is already confirmed.")
+            try:
+                opt = poll["options"][int(self.body.get("option"))]
+            except (TypeError, ValueError, IndexError):
+                raise ApiError(400, "Pick a choice.")
+            meetings = self._meetings()
+            if len(meetings) >= MAX_MEETINGS:
+                raise ApiError(400, "Too many meetings in Team Corner. Ask the coach to remove old ones.")
+            sess = poll["session"]
+            meeting = {"id": secrets.token_hex(4), "status": "scheduled", "type": sess["type"],
+                       "title": sess.get("title", ""), "date": opt["date"], "start": opt.get("start", ""),
+                       "end": opt.get("end", ""), "place": sess.get("place", ""), "note": sess.get("note", ""),
+                       "slots": {"snacks": 1, "present": 1 if sess["type"] == "meeting" else 0},
+                       "fromPoll": msg["id"]}
+            if actor["role"] == "kid":
+                meeting["by"], meeting["byName"] = actor["u"], actor["name"]
+            meetings.append(meeting)
+            meetings.sort(key=lambda m: (m["date"], m.get("start", "")))
+            self._set_json("team:meetings", meetings)
+            notified = self._notify_parents(meeting, "scheduled", actor["name"]) if self.body.get("notify", True) else None
+            poll["decided"] = {"option": poll["options"].index(opt), "meetingId": meeting["id"], "by": actor["name"],
+                               "at": int(time.time()), "emailed": (notified or {}).get("sent", 0),
+                               "emailError": (notified or {}).get("error", "")}
         elif op in ("pin", "unpin"):
             if not self._chat_can_pin(actor):
                 raise ApiError(403, "Only the coach, mentors and captains can pin messages.")
