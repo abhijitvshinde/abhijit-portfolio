@@ -11,12 +11,15 @@ One endpoint, routed by ?action=...
            team_avail, team_away also work for the coach with {username} (answer stamped "Coach")
            team_meeting, team_mentor (POST, coach; captains may add sessions and edit their own)
            team_public (GET, no login: calendar with counts only, no names)
+  Coach  : team_emails (POST {emails: [...]}) = parent email list for session notices
   Mentor : (login set by the coach via team_mentor op=login) team (GET), mentor_avail, mentor_away,
            hours (GET/POST: their volunteer-hours sheet). Coach: hours (GET all), hours_decide.
 
 Required environment variables (set in Vercel -> Project -> Settings -> Environment Variables):
   ADMIN_USERNAME      coach login name
   ADMIN_PASSWORD      coach password
+  RESEND_API_KEY      optional; Resend key for emailing parents about new / confirmed /
+                      cancelled sessions (NOTIFY_FROM overrides the sender address)
   SESSION_SECRET      optional; long random string used to sign login cookies. If unset,
                       a key is derived from the Redis token (which is already secret).
   KV_REST_API_URL / KV_REST_API_TOKEN   (added automatically by the Upstash Redis integration;
@@ -38,6 +41,7 @@ import secrets
 import threading
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 
 PREFIX = "fll:"
@@ -80,6 +84,10 @@ MAX_PM_POSTS = 80
 TEAM_EXCLUDE = {"demo"}
 TEAM_TZ = "America/New_York"
 TEAM_PAGE_URL = "https://www.abhijitvshinde.com/fll-team.html"
+TEAM_HUB_URL = "https://www.mechanicalmasters67741.com/team-hub.html"
+EMAIL_RE = re.compile(r"^[^@\s<>,;\"]{1,64}@[A-Za-z0-9.-]{1,180}\.[A-Za-z]{2,24}$")
+MAX_NOTIFY_EMAILS = 100
+NOTIFY_FROM_DEFAULT = "Mechanical Masters <team@mechanicalmasters67741.com>"
 
 
 def presence_gaps(meeting, people):
@@ -411,6 +419,7 @@ class handler(BaseHTTPRequestHandler):
                 ("POST", "team_volunteer"): self.team_volunteer,
                 ("POST", "team_parent"): self.team_parent,
                 ("POST", "team_meeting"): self.team_meeting,
+                ("POST", "team_emails"): self.team_emails,
                 ("POST", "team_mentor"): self.team_mentor,
                 ("POST", "mentor_avail"): self.mentor_avail,
                 ("POST", "mentor_away"): self.mentor_away,
@@ -888,6 +897,8 @@ class handler(BaseHTTPRequestHandler):
             }
             posts = self._get_json("pm:posts") or []
             out["captain"] = any(p["username"] == sess["u"] and p["area"] == "all" for p in posts)
+            if out["captain"]:
+                out["canEmail"] = bool(os.environ.get("RESEND_API_KEY", "").strip())
             return self._send(200, out)
         # coach: everyone's availability and time away
         names = self._team_members()
@@ -910,6 +921,8 @@ class handler(BaseHTTPRequestHandler):
                 })
         out["kids"] = kids
         out["mentors"] = self._get_json("team:mentors") or []
+        out["notifyEmails"] = self._get_json("team:notify_emails") or []
+        out["canEmail"] = bool(os.environ.get("RESEND_API_KEY", "").strip())
         self._send(200, out)
 
     def _team_members(self):
@@ -1117,6 +1130,7 @@ class handler(BaseHTTPRequestHandler):
                 raise ApiError(403, "Only the coach, captain or vice captain can plan sessions.")
         meetings = self._meetings()
         op = self.body.get("op")
+        changed_to = None
 
         def find(meeting_id):
             meeting = next((m for m in meetings if m["id"] == meeting_id), None)
@@ -1160,6 +1174,8 @@ class handler(BaseHTTPRequestHandler):
             if "status" in self.body:
                 if self.body["status"] not in ("proposed", "scheduled", "cancelled"):
                     raise ApiError(400, "Bad status.")
+                if meeting.get("status") != self.body["status"] and self.body["status"] != "proposed":
+                    changed_to = self.body["status"]
                 meeting["status"] = self.body["status"]
             if "slots" in self.body:
                 slots = self.body.get("slots")
@@ -1175,7 +1191,93 @@ class handler(BaseHTTPRequestHandler):
             raise ApiError(400, "Bad request.")
         meetings.sort(key=lambda m: (m["date"], m.get("start", "")))
         self._set_json("team:meetings", meetings)
-        self._send(200, {"ok": True, "meetings": meetings})
+        reply = {"ok": True, "meetings": meetings}
+        if self.body.get("notify") and (op == "add" or changed_to):
+            reply["notified"] = self._notify_parents(meeting, "new" if op == "add" else changed_to,
+                                                     captain["name"] if captain else "Coach")
+        self._send(200, reply)
+
+    # --- parent emails about sessions (sent through Resend)
+
+    def team_emails(self):
+        """Coach: {emails: [..]} replaces the parent email list."""
+        self._require("coach")
+        raw = self.body.get("emails")
+        if not isinstance(raw, list):
+            raise ApiError(400, "Bad request.")
+        emails, bad = [], []
+        for e in raw:
+            e = str(e).strip().strip(",;").strip()
+            if not e:
+                continue
+            if len(e) > 254 or not EMAIL_RE.match(e):
+                bad.append(e[:60])
+            elif e.lower() not in {x.lower() for x in emails}:
+                emails.append(e)
+        if bad:
+            raise ApiError(400, "These don't look like email addresses: " + ", ".join(bad[:5]))
+        if len(emails) > MAX_NOTIFY_EMAILS:
+            raise ApiError(400, "Too many emails (the limit is %d)." % MAX_NOTIFY_EMAILS)
+        self._set_json("team:notify_emails", emails)
+        self._send(200, {"ok": True, "emails": emails})
+
+    def _notify_parents(self, m, kind, by):
+        """Email every parent on the list about a session. Returns {sent} or {error}; never raises,
+        so a mail problem never loses the saved session."""
+        key = os.environ.get("RESEND_API_KEY", "").strip()
+        emails = self._get_json("team:notify_emails") or []
+        if not key:
+            return {"error": "Email is not set up yet (no RESEND_API_KEY)."}
+        if not emails:
+            return {"error": "No parent emails saved yet."}
+        import datetime
+        labels = {"meeting": "Team meeting", "zoo": "Zoo visit", "fundraiser": "Fundraiser",
+                  "team_visit": "Team visit", "outreach": "Outreach", "competition": "Competition",
+                  "other": "Activity"}
+        name = m.get("title") or labels.get(m.get("type"), "Team meeting")
+        d = datetime.date.fromisoformat(m["date"])
+        day = d.strftime("%A, %B ") + str(d.day)
+
+        def t12(t):
+            hh, mm = map(int, t.split(":"))
+            return "%d:%02d %s" % ((hh - 1) % 12 + 1, mm, "AM" if hh < 12 else "PM")
+        when = day + (", " + t12(m["start"]) + (" to " + t12(m["end"]) if m.get("end") else "")
+                      if m.get("start") else "")
+        head = {"new": ("New session", "A new session has been added" +
+                        (" (proposed, please answer if your child can come)" if m.get("status") == "proposed" else "")),
+                "scheduled": ("Confirmed", "This session is confirmed and happening"),
+                "cancelled": ("Cancelled", "This session has been cancelled")}[kind]
+        subject = "%s: %s on %s" % (head[0], name, d.strftime("%a %b ") + str(d.day))
+        lines = [head[1] + ".", "", name, when]
+        if m.get("place"):
+            lines.append("Place: " + m["place"])
+        if m.get("note"):
+            lines.append("Note: " + m["note"])
+        lines += ["", ("Added by " if kind == "new" else "Updated by ") + by + ".",
+                  "See all sessions and answer for your child: " + TEAM_HUB_URL, "",
+                  "Mechanical Masters, FIRST LEGO League team #67741",
+                  "You get these emails because the coach added you to the parent list. "
+                  "Please don't reply to this email; ask the coach if you'd like to stop."]
+        sender = os.environ.get("NOTIFY_FROM", "").strip() or NOTIFY_FROM_DEFAULT
+        url = os.environ.get("RESEND_API_URL", "https://api.resend.com/emails")
+        sent = 0
+        try:
+            for i in range(0, len(emails), 49):
+                body = json.dumps({"from": sender, "to": [sender.split("<")[-1].rstrip(">")],
+                                   "bcc": emails[i:i + 49], "subject": subject,
+                                   "text": "\n".join(lines)}).encode()
+                req = urllib.request.Request(url, data=body, method="POST", headers={
+                    "Authorization": "Bearer " + key, "Content-Type": "application/json",
+                    "User-Agent": "mechanical-masters-team/1.0"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    r.read()
+                sent += len(emails[i:i + 49])
+        except urllib.error.HTTPError as e:
+            detail = e.read()[:200].decode("utf-8", "replace")
+            return {"error": "Email failed (%d): %s" % (e.code, detail), "sent": sent}
+        except Exception as e:  # network trouble
+            return {"error": "Email failed: " + type(e).__name__, "sent": sent}
+        return {"sent": sent}
 
     def team_mentor(self):
         """Coach manages mentors (they have no logins):
