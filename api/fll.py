@@ -9,7 +9,7 @@ One endpoint, routed by ?action=...
   Team page (/fll-team.html, kid logins used by parents):
            team (GET), team_avail, team_away, team_volunteer, team_parent (POST, kid)
            team_avail, team_away also work for the coach with {username} (answer stamped "Coach")
-           team_meeting, team_mentor (POST, coach)
+           team_meeting, team_mentor (POST, coach; captains may add sessions and edit their own)
            team_public (GET, no login: calendar with counts only, no names)
   Mentor : (login set by the coach via team_mentor op=login) team (GET), mentor_avail, mentor_away,
            hours (GET/POST: their volunteer-hours sheet). Coach: hours (GET all), hours_decide.
@@ -886,6 +886,8 @@ class handler(BaseHTTPRequestHandler):
                 "away": self._get_json("team:away:" + sess["u"]) or [],
                 "parents": self._get_json("team:parents:" + sess["u"]) or {},
             }
+            posts = self._get_json("pm:posts") or []
+            out["captain"] = any(p["username"] == sess["u"] and p["area"] == "all" for p in posts)
             return self._send(200, out)
         # coach: everyone's availability and time away
         names = self._team_members()
@@ -1093,14 +1095,40 @@ class handler(BaseHTTPRequestHandler):
         self._set_json("team:parents:" + sess["u"], names)
         self._send(200, {"ok": True, "parents": names})
 
+    def _captain(self):
+        """The logged-in kid if they hold a Captain / Vice Captain post (area "all"), else None."""
+        sess, user = self._require("kid")
+        posts = self._get_json("pm:posts") or []
+        if any(p["username"] == sess["u"] and p["area"] == "all" for p in posts):
+            return {"username": sess["u"], "name": user["name"]}
+        return None
+
     def team_meeting(self):
         """Coach: {op: add|update|remove, id?, type, title, date, start, end, place, note, status, slots}.
-        type: meeting (default) or an activity such as zoo, fundraiser, team_visit."""
-        self._require("coach")
+        type: meeting (default) or an activity such as zoo, fundraiser, team_visit.
+        Captain / Vice Captain (kid with an "all" post on the project board) may add sessions and
+        change or remove the ones they added."""
+        captain = None
+        if self._role() == "coach":
+            self._require("coach")
+        else:
+            captain = self._captain()
+            if not captain:
+                raise ApiError(403, "Only the coach, captain or vice captain can plan sessions.")
         meetings = self._meetings()
         op = self.body.get("op")
+
+        def find(meeting_id):
+            meeting = next((m for m in meetings if m["id"] == meeting_id), None)
+            if not meeting:
+                raise ApiError(404, "That meeting no longer exists.")
+            if captain and meeting.get("by") != captain["username"]:
+                raise ApiError(403, "Captains can only change sessions they added. Ask the coach.")
+            return meeting
+
         if op == "remove":
             meeting_id = self._id(self.body.get("id"), "meeting")
+            find(meeting_id)
             meetings = [m for m in meetings if m["id"] != meeting_id]
             self.store.cmd("DEL", PREFIX + "team:vol:" + meeting_id)
         elif op in ("add", "update"):
@@ -1110,12 +1138,12 @@ class handler(BaseHTTPRequestHandler):
                 kind = self.body.get("type") or "meeting"
                 meeting = {"id": secrets.token_hex(4), "status": "proposed", "type": "meeting",
                            "slots": {"snacks": 1, "present": 1 if kind == "meeting" else 0}}
+                if captain:
+                    meeting["by"] = captain["username"]
+                    meeting["byName"] = captain["name"]
                 meetings.append(meeting)
             else:
-                meeting_id = self._id(self.body.get("id"), "meeting")
-                meeting = next((m for m in meetings if m["id"] == meeting_id), None)
-                if not meeting:
-                    raise ApiError(404, "That meeting no longer exists.")
+                meeting = find(self._id(self.body.get("id"), "meeting"))
             if op == "add" or "date" in self.body:
                 meeting["date"] = self._date(self.body.get("date"))
             for field in ("start", "end"):
