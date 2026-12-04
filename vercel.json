@@ -1,9 +1,30 @@
 {
   "rewrites": [
-    { "source": "/fll-team.ics", "destination": "/api/fll?action=team_ics" }
+    {
+      "source": "/fll-team.ics",
+      "destination": "/api/fll?action=team_ics"
+    },
+    {
+      "source": "/api/reminder-cron",
+      "destination": "/api/fll?action=reminder_cron"
+    }
   ],
   "redirects": [
-    { "source": "/contact.html", "destination": "/#contact", "permanent": true },
-    { "source": "/research.html", "destination": "/#research", "permanent": true }
+    {
+      "source": "/contact.html",
+      "destination": "/#contact",
+      "permanent": true
+    },
+    {
+      "source": "/research.html",
+      "destination": "/#research",
+      "permanent": true
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/reminder-cron",
+      "schedule": "0 22 * * *"
+    }
   ]
 }

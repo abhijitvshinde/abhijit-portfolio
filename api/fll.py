@@ -90,6 +90,7 @@ TEAM_PAGE_URL = "https://www.abhijitvshinde.com/fll-team.html"
 TEAM_HUB_URL = "https://www.mechanicalmasters67741.com/team-hub.html"
 EMAIL_RE = re.compile(r"^[^@\s<>,;\"]{1,64}@[A-Za-z0-9.-]{1,180}\.[A-Za-z]{2,24}$")
 MAX_NOTIFY_EMAILS = 100
+REMIND_DAYS = 21
 
 # team chat
 CHAT_DEFAULT_CHANNELS = [
@@ -548,6 +549,9 @@ class handler(BaseHTTPRequestHandler):
                 ("POST", "team_meeting"): self.team_meeting,
                 ("POST", "team_emails"): self.team_emails,
                 ("POST", "team_email_test"): self.team_email_test,
+                ("POST", "team_reminder"): self.team_reminder,
+                ("POST", "team_email_kids"): self.team_email_kids,
+                ("GET", "reminder_cron"): self.reminder_cron,
                 ("GET", "chat_sync"): self.chat_sync,
                 ("GET", "chat_channel"): self.chat_channel,
                 ("GET", "chat_thread"): self.chat_thread,
@@ -1064,6 +1068,8 @@ class handler(BaseHTTPRequestHandler):
         out["kids"] = kids
         out["mentors"] = self._get_json("team:mentors") or []
         out["parentEmails"] = self._parent_emails()
+        out["emailKids"] = self._get_json("team:email_kids") or {}
+        out["reminder"] = self._get_json("team:reminder") or {"weekday": -1}
         out["notifyEmails"] = self._get_json("team:notify_emails") or []
         out["canEmail"] = bool(os.environ.get("RESEND_API_KEY", "").strip())
         self._send(200, out)
@@ -1389,6 +1395,316 @@ class handler(BaseHTTPRequestHandler):
                   "date": time.strftime("%Y-%m-%d"), "start": "16:00", "end": "18:00",
                   "place": "Test only", "note": "This is a test email from Team Corner"}
         self._send(200, {"ok": True, "notified": self._notify_parents(sample, "new", "Coach", [to])})
+
+    # --- weekly reminder email to parents: upcoming sessions, volunteer spots, and per family
+    #     "can your child come?" + vacation dates. Coach previews / sends; optional weekly auto
+    #     send by Vercel cron (/api/reminder-cron), at most once every 5 days.
+
+    def _team_today(self):
+        import datetime
+        try:
+            from zoneinfo import ZoneInfo
+            return datetime.datetime.now(ZoneInfo(TEAM_TZ)).date()
+        except Exception:
+            return (datetime.datetime.utcnow() - datetime.timedelta(hours=5)).date()
+
+    def _reminder_data(self):
+        import datetime
+        today = self._team_today()
+        until = (today + datetime.timedelta(days=REMIND_DAYS)).isoformat()
+        meetings = [m for m in self._meetings() if m.get("status") != "cancelled" and today.isoformat() <= m["date"] <= until]
+        vols = {}
+        if meetings:
+            raw = self.store.cmd("MGET", *[PREFIX + "team:vol:" + m["id"] for m in meetings])
+            vols = {m["id"]: json.loads(r) for m, r in zip(meetings, raw) if r}
+        names = self._team_members()
+        kids = {}
+        if names:
+            keys = []
+            for n in names:
+                keys += [PREFIX + "user:" + n, PREFIX + "team:avail:" + n, PREFIX + "team:away:" + n]
+            raw = self.store.cmd("MGET", *keys)
+            for i, n in enumerate(names):
+                u_raw, a_raw, w_raw = raw[3 * i: 3 * i + 3]
+                if u_raw:
+                    kids[n] = {"name": json.loads(u_raw)["name"], "avail": json.loads(a_raw) if a_raw else {},
+                               "away": json.loads(w_raw) if w_raw else []}
+        return {"today": today.isoformat(), "meetings": meetings, "vols": vols,
+                "counts": self._counts(meetings) if meetings else {}, "kids": kids}
+
+    @staticmethod
+    def _fmt_day(date):
+        import datetime
+        d = datetime.date.fromisoformat(date)
+        return d.strftime("%a %b ") + str(d.day)
+
+    @staticmethod
+    def _fmt_t(t):
+        if not t:
+            return ""
+        hh, mm = map(int, t.split(":"))
+        return "%d:%02d %s" % ((hh - 1) % 12 + 1, mm, "AM" if hh < 12 else "PM")
+
+    def _kid_answer(self, kid, m):
+        s = (kid["avail"].get(m["id"]) or {}).get("s")
+        if s:
+            return {"yes": "Yes", "maybe": "Maybe", "no": "No"}[s]
+        if any(a["from"] <= m["date"] <= a["to"] for a in kid["away"]):
+            return "Away"
+        return ""
+
+    def _reminder_email(self, data, kid_u=None):
+        """(subject, text, html) for the general list, or for one family when kid_u is given."""
+        from html import escape as E
+        labels = {"meeting": "Team meeting", "zoo": "Zoo visit", "fundraiser": "Fundraiser",
+                  "team_visit": "Visit another team", "outreach": "Outreach", "competition": "Competition",
+                  "other": "Activity"}
+        team_url = "https://www.mechanicalmasters67741.com/apps/fll-team.html"
+        ics = "webcal://www.mechanicalmasters67741.com/fll-team.ics"
+        gcal = "https://calendar.google.com/calendar/r?cid=" + urllib.parse.quote(ics, safe="")
+        kid = data["kids"].get(kid_u) if kid_u else None
+        text, html = [], []
+        green, red, muted = "#3f7d00", "#b91c1c", "#64748b"
+
+        def who(p):
+            rel = {"Mother": "mom", "Father": "dad"}.get(p.get("by"), "")
+            base = p.get("name") or (p.get("by") or "Parent")
+            return base + (" (" + p.get("kid", "") + "'s " + rel + ")" if rel and p.get("kid") else "")
+
+        open_spots = 0
+        if kid:
+            text += ["Hi " + kid["name"] + "'s family,", ""]
+            html.append("<p>Hi " + E(kid["name"]) + "&#8217;s family,</p>")
+        else:
+            text += ["Hi Mechanical Masters families,", ""]
+            html.append("<p>Hi Mechanical Masters families,</p>")
+        intro = "Here are our sessions for the next 3 weeks, with the volunteer spots that are still open."
+        text += [intro, ""]
+        html.append("<p>" + intro + "</p>")
+
+        if kid and data["meetings"]:
+            missing = [m for m in data["meetings"] if not self._kid_answer(kid, m)]
+            text.append("CAN " + kid["name"].upper() + " COME?")
+            html.append('<h3 style="margin:18px 0 6px">Can ' + E(kid["name"]) + " come?</h3><ul style=\"padding-left:18px;margin:0\">")
+            for m in data["meetings"]:
+                ans = self._kid_answer(kid, m)
+                label = self._fmt_day(m["date"]) + " – " + (m.get("title") or labels.get(m.get("type"), "Team meeting"))
+                text.append("  " + label + ": " + (ans or "NOT ANSWERED YET"))
+                html.append("<li>" + E(label) + ": " + ('<b>' + E(ans) + "</b>" if ans else
+                            '<b style="color:' + red + '">not answered yet</b>') + "</li>")
+            html.append("</ul>")
+            if missing:
+                tip = "Please answer for the dates marked \"not answered yet\" so we can plan (log in with " + kid["name"] + "'s FLL login)."
+                text.append(tip)
+                html.append('<p style="color:' + red + '">' + E(tip) + "</p>")
+            ahead = [a for a in kid["away"] if a["to"] >= data["today"]]
+            if ahead:
+                trips = ", ".join(self._fmt_day(a["from"]) + ("–" + self._fmt_day(a["to"]) if a["to"] != a["from"] else "") for a in ahead)
+                line = "Vacation / time away on file: " + trips + "."
+            else:
+                line = "No vacation dates on file. If " + kid["name"] + " will be away (trips, holidays, other events), please add the dates."
+            text += [line, ""]
+            html.append("<p>" + E(line) + "</p>")
+
+        text.append("UPCOMING SESSIONS")
+        html.append('<h3 style="margin:18px 0 6px">Upcoming sessions</h3>')
+        if not data["meetings"]:
+            text.append("No sessions planned in the next 3 weeks yet.")
+            html.append("<p>No sessions planned in the next 3 weeks yet.</p>")
+        for m in data["meetings"]:
+            name = m.get("title") or labels.get(m.get("type"), "Team meeting")
+            when = self._fmt_day(m["date"]) + (", " + self._fmt_t(m["start"]) + ("–" + self._fmt_t(m["end"]) if m.get("end") else "") if m.get("start") else "")
+            confirmed = m.get("status") == "scheduled"
+            status = "Confirmed" if confirmed else "Proposed – please answer if your child can come"
+            c = data["counts"].get(m["id"], {}).get("kids", {})
+            vol = data["vols"].get(m["id"], {})
+            text += ["", when + " – " + name + (" @ " + m["place"] if m.get("place") else "") + " (" + status + ")"]
+            if m.get("note"):
+                text.append("  Note: " + m["note"])
+            if c:
+                text.append("  Kids: %d coming, %d maybe, %d can't" % (c.get("coming", 0) - c.get("maybe", 0), c.get("maybe", 0), c.get("absent", 0)))
+            rows = []
+            if confirmed:
+                snacks = vol.get("snacks", [])
+                slots = int(m.get("slots", {}).get("snacks", 1))
+                free = max(0, slots - len(snacks))
+                open_spots += free
+                s_txt = ", ".join(who(p) for p in snacks)
+                rows.append(("Snacks", s_txt, ("%d spot%s OPEN" % (free, "" if free == 1 else "s")) if free else ""))
+                if int(m.get("slots", {}).get("present", 1)) > 0:
+                    present = vol.get("present", [])
+                    gaps = presence_gaps(m, present)
+                    p_txt = ", ".join(who(p) + (" " + self._fmt_t(p["from"]) + "–" + self._fmt_t(p["to"]) if p.get("from") and p.get("to") else "") for p in present)
+                    if gaps:
+                        open_spots += 1
+                        need = "whole session" if gaps == [["", ""]] or (len(gaps) == 1 and gaps[0] == [m.get("start"), m.get("end")]) else \
+                            ", ".join(self._fmt_t(a) + "–" + self._fmt_t(b) for a, b in gaps)
+                        g_txt = "OPEN: need a parent " + need
+                    else:
+                        g_txt = ""
+                    rows.append(("Parent present", p_txt, g_txt))
+            else:
+                rows.append(("Volunteers", "", "sign-up opens once the session is confirmed"))
+            for label, names_txt, open_txt in rows:
+                text.append("  " + label + ": " + (names_txt or "nobody yet") + (" – " + open_txt if open_txt else ""))
+            html.append('<div style="border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px;margin:8px 0">'
+                        '<div style="font-weight:700">' + E(when) + " &middot; " + E(name) + "</div>"
+                        '<div style="color:' + (green if confirmed else muted) + ';font-size:13px">' + E(status) +
+                        (" &middot; " + E(m["place"]) if m.get("place") else "") + "</div>" +
+                        ('<div style="font-size:13px;color:' + muted + '">' + E(m["note"]) + "</div>" if m.get("note") else "") +
+                        ('<div style="font-size:13px;margin-top:4px">Kids: %d coming, %d maybe, %d can&#8217;t</div>'
+                         % (c.get("coming", 0) - c.get("maybe", 0), c.get("maybe", 0), c.get("absent", 0)) if c else "") +
+                        "".join('<div style="font-size:14px;margin-top:4px"><b>' + E(label) + ":</b> " + (E(names_txt) or '<span style="color:' + muted + '">nobody yet</span>') +
+                                (' &middot; <b style="color:' + (red if "OPEN" in open_txt else muted) + '">' + E(open_txt) + "</b>" if open_txt else "") + "</div>"
+                                for label, names_txt, open_txt in rows) + "</div>")
+
+        if not kid:
+            pending = []
+            for k in data["kids"].values():
+                n = sum(1 for m in data["meetings"] if not self._kid_answer(k, m))
+                if n:
+                    pending.append("%s (%d)" % (k["name"], n))
+            if pending:
+                line = "Still waiting for answers for: " + ", ".join(pending) + ". Parents, please log in with your child's FLL login and answer, and add any vacation dates."
+                text += ["", line]
+                html.append('<p style="color:' + red + '">' + E(line) + "</p>")
+        ask = ("Please sign up if you can help: %d volunteer spot%s still open." % (open_spots, "" if open_spots == 1 else "s")) if open_spots else "All volunteer spots are covered – thank you!"
+        text += ["", ask, "Answer, sign up and add vacation dates: " + team_url,
+                 "Add the team calendar to your phone: " + ics, "Google Calendar: " + gcal, "",
+                 "Thank you! – Coach, Mechanical Masters #67741",
+                 "Please don't reply to this email; contact the coach directly."]
+        btn = 'display:inline-block;padding:10px 16px;border-radius:8px;text-decoration:none;font-weight:700;margin:4px 6px 4px 0;'
+        html.append("<p><b>" + E(ask) + "</b></p>"
+                    '<p><a href="' + team_url + '" style="' + btn + 'background:#a3e635;color:#020617">Answer &amp; sign up</a>'
+                    '<a href="' + gcal + '" style="' + btn + 'background:#e2e8f0;color:#0f172a">Add to Google Calendar</a>'
+                    '<a href="' + ics.replace("webcal://", "https://") + '" style="' + btn + 'background:#e2e8f0;color:#0f172a">Calendar file (iPhone / Outlook)</a></p>'
+                    '<p style="color:' + muted + ';font-size:12px">Log in with your child&#8217;s FLL login. Please don&#8217;t reply to this email; contact the coach directly.</p>')
+        subject = ("Mechanical Masters: " + ("%d volunteer spot%s open – " % (open_spots, "" if open_spots == 1 else "s") if open_spots else "") +
+                   "sessions for the next 3 weeks")
+        if kid and any(not self._kid_answer(kid, m) for m in data["meetings"]):
+            subject = "Can " + kid["name"] + " come? " + subject
+        page = ('<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#0f172a;max-width:640px">'
+                + "".join(html) + "</div>")
+        return subject, "\n".join(text), page
+
+    def _reminder_messages(self, data):
+        """One personal email per parent mapped to a child; one BCC email for the rest."""
+        mapping = self._get_json("team:email_kids") or {}
+        emails = self._notify_emails()
+        personal, rest = [], []
+        for e in emails:
+            k = mapping.get(e.lower())
+            (personal if k in data["kids"] else rest).append((e, k))
+        msgs = []
+        for e, k in personal:
+            subj, text, page = self._reminder_email(data, k)
+            msgs.append({"to": [e], "subject": subj, "text": text, "html": page})
+        if rest:
+            subj, text, page = self._reminder_email(data)
+            msgs.append({"bcc": [e for e, _ in rest], "subject": subj, "text": text, "html": page})
+        return msgs
+
+    def _resend_batch(self, msgs):
+        """Send several emails in one Resend call. Returns {sent} or {error}."""
+        key = os.environ.get("RESEND_API_KEY", "").strip()
+        if not key:
+            return {"error": "Email is not set up yet (no RESEND_API_KEY)."}
+        sender = os.environ.get("NOTIFY_FROM", "").strip() or NOTIFY_FROM_DEFAULT
+        own = sender.split("<")[-1].rstrip(">")
+        out = []
+        for m in msgs:
+            for i in range(0, len(m.get("bcc", [None])), 49):
+                item = {"from": sender, "subject": m["subject"], "text": m["text"], "html": m["html"]}
+                if m.get("bcc"):
+                    item.update({"to": [own], "bcc": m["bcc"][i:i + 49]})
+                else:
+                    item["to"] = m["to"]
+                out.append(item)
+        url = os.environ.get("RESEND_API_URL", "https://api.resend.com/emails").rstrip("/") + "/batch"
+        try:
+            req = urllib.request.Request(url, data=json.dumps(out).encode(), method="POST", headers={
+                "Authorization": "Bearer " + key, "Content-Type": "application/json",
+                "User-Agent": "mechanical-masters-team/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                r.read()
+        except urllib.error.HTTPError as e:
+            return {"error": "Email failed (%d): %s" % (e.code, e.read()[:200].decode("utf-8", "replace"))}
+        except Exception as e:
+            return {"error": "Email failed: " + type(e).__name__}
+        return {"sent": sum(len(x["to"]) - (1 if x.get("bcc") else 0) + len(x.get("bcc", [])) for x in out)}
+
+    def _send_reminder(self, by):
+        data = self._reminder_data()
+        msgs = self._reminder_messages(data)
+        if not msgs:
+            return {"error": "No parent emails saved yet."}
+        result = self._resend_batch(msgs)
+        state = self._get_json("team:reminder") or {}
+        if "sent" in result:
+            state.update({"lastSent": int(time.time()), "lastBy": by, "lastCount": result["sent"]})
+            self._set_json("team:reminder", state)
+        return result
+
+    def team_reminder(self):
+        """Coach: {op: preview (kid?) | send | settings (weekday: -1 off, 0 Mon .. 6 Sun)}."""
+        self._require("coach")
+        op = self.body.get("op")
+        state = self._get_json("team:reminder") or {"weekday": -1}
+        if op == "preview":
+            data = self._reminder_data()
+            kid = self.body.get("kid") if self.body.get("kid") in data["kids"] else None
+            subj, text, page = self._reminder_email(data, kid)
+            mapping = self._get_json("team:email_kids") or {}
+            emails = self._notify_emails()
+            return self._send(200, {"subject": subj, "html": page, "recipients": len(emails),
+                                    "personal": sum(1 for e in emails if mapping.get(e.lower()) in data["kids"])})
+        if op == "send":
+            result = self._send_reminder("Coach")
+            return self._send(200, {"ok": True, "result": result, "state": self._get_json("team:reminder") or state})
+        if op == "settings":
+            try:
+                wd = int(self.body.get("weekday"))
+            except (TypeError, ValueError):
+                raise ApiError(400, "Pick a day.")
+            if wd < -1 or wd > 6:
+                raise ApiError(400, "Pick a day.")
+            state["weekday"] = wd
+            self._set_json("team:reminder", state)
+            return self._send(200, {"ok": True, "state": state})
+        raise ApiError(400, "Bad request.")
+
+    def team_email_kids(self):
+        """Coach: {map: {email: kid username or ""}} - which child each parent email belongs to."""
+        self._require("coach")
+        raw = self.body.get("map")
+        if not isinstance(raw, dict):
+            raise ApiError(400, "Bad request.")
+        kids = set(self._team_members())
+        allowed = {e.lower() for e in self._notify_emails()}
+        mapping = self._get_json("team:email_kids") or {}
+        for e, k in raw.items():
+            e = str(e).lower()
+            if e not in allowed:
+                continue
+            if k in kids:
+                mapping[e] = k
+            else:
+                mapping.pop(e, None)
+        self._set_json("team:email_kids", mapping)
+        self._send(200, {"ok": True, "map": mapping})
+
+    def reminder_cron(self):
+        """No login (Vercel cron, daily). Sends the weekly reminder on the coach's chosen day,
+        at most once every 5 days, so calling it early or twice can't spam parents."""
+        state = self._get_json("team:reminder") or {}
+        wd = int(state.get("weekday", -1))
+        today = self._team_today()
+        if wd < 0 or today.weekday() != wd:
+            return self._send(200, {"ok": True, "sent": False, "why": "not today"})
+        if time.time() - int(state.get("lastSent", 0)) < 5 * 86400:
+            return self._send(200, {"ok": True, "sent": False, "why": "already sent"})
+        result = self._send_reminder("Weekly reminder")
+        self._send(200, {"ok": True, "sent": "sent" in result})
 
     def _notify_parents(self, m, kind, by, recipients=None):
         """Email every parent on the list about a session. Returns {sent} or {error}; never raises,
