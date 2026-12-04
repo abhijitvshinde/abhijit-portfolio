@@ -112,7 +112,8 @@ CHAT_PINS_MAX = 20
 CHAT_MENTIONS_KEEP = 30
 CHAT_SEARCH_MAX = 40
 CHAT_RATE_PER_MIN = 20
-CHAT_MAX_CHANNELS = 15
+CHAT_MAX_CHANNELS = 60          # public channels + group chats
+CHAT_GROUPS_PER_USER = 8
 NOTIFY_FROM_DEFAULT = "Mechanical Masters <team@mechanicalmasters67741.com>"
 
 
@@ -286,6 +287,90 @@ def get_store():
     if dev:
         return FileStore(dev)
     return None
+
+
+
+# ---------------------------------------------------------------- web push (chat notifications)
+# Standard Web Push (RFC 8030/8291/8292): payload encrypted with aes128gcm, VAPID (ES256) auth.
+# Needs the "cryptography" package (requirements.txt); imported lazily so everything else
+# keeps working without it.
+
+PUSH_HOSTS = ("fcm.googleapis.com", "push.services.mozilla.com", "push.apple.com",
+              "notify.windows.com", "updates.push.services.mozilla.com")
+PUSH_MAX_DEVICES = 6
+
+
+def b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def b64u_dec(s):
+    return base64.urlsafe_b64decode(str(s) + "=" * (-len(str(s)) % 4))
+
+
+def push_endpoint_ok(endpoint):
+    """Only real browser push services (never let a client point the server at another host)."""
+    try:
+        u = urllib.parse.urlparse(endpoint)
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower()
+    return u.scheme == "https" and any(host == h or host.endswith("." + h) for h in PUSH_HOSTS)
+
+
+def push_encrypt(sub, payload):
+    """aes128gcm body for one subscription (RFC 8291)."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives import serialization
+    ua_pub = b64u_dec(sub["keys"]["p256dh"])
+    auth = b64u_dec(sub["keys"]["auth"])
+    ua_key = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_pub)
+    as_priv = ec.generate_private_key(ec.SECP256R1())
+    as_pub = as_priv.public_key().public_bytes(serialization.Encoding.X962,
+                                               serialization.PublicFormat.UncompressedPoint)
+    shared = as_priv.exchange(ec.ECDH(), ua_key)
+
+    def hm(key, data):
+        return hmac.new(key, data, hashlib.sha256).digest()
+    ikm = hm(hm(auth, shared), b"WebPush: info\x00" + ua_pub + as_pub + b"\x01")
+    salt = secrets.token_bytes(16)
+    prk = hm(salt, ikm)
+    cek = hm(prk, b"Content-Encoding: aes128gcm\x00\x01")[:16]
+    nonce = hm(prk, b"Content-Encoding: nonce\x00\x01")[:12]
+    cipher = AESGCM(cek).encrypt(nonce, payload + b"\x02", None)
+    return salt + (4096).to_bytes(4, "big") + bytes([len(as_pub)]) + as_pub + cipher
+
+
+def push_vapid_header(endpoint, priv_value, pub_b64):
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    u = urllib.parse.urlparse(endpoint)
+    head = b64u(json.dumps({"typ": "JWT", "alg": "ES256"}).encode())
+    claims = b64u(json.dumps({"aud": f"{u.scheme}://{u.netloc}", "exp": int(time.time()) + 12 * 3600,
+                              "sub": "https://www.mechanicalmasters67741.com"}).encode())
+    signing = f"{head}.{claims}".encode()
+    key = ec.derive_private_key(priv_value, ec.SECP256R1())
+    r, s = decode_dss_signature(key.sign(signing, ec.ECDSA(hashes.SHA256())))
+    jwt = signing.decode() + "." + b64u(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
+    return f"vapid t={jwt}, k={pub_b64}"
+
+
+def push_send(sub, payload, priv_value, pub_b64):
+    """POST one notification. Returns the HTTP status (0 on network error)."""
+    body = push_encrypt(sub, payload)
+    req = urllib.request.Request(sub["endpoint"], data=body, method="POST", headers={
+        "Content-Type": "application/octet-stream", "Content-Encoding": "aes128gcm",
+        "TTL": "86400", "Urgency": "normal",
+        "Authorization": push_vapid_header(sub["endpoint"], priv_value, pub_b64)})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return 0
 
 
 # ---------------------------------------------------------------- auth helpers
@@ -474,6 +559,9 @@ class handler(BaseHTTPRequestHandler):
                 ("POST", "chat_post"): self.chat_post,
                 ("POST", "chat_edit"): self.chat_edit,
                 ("POST", "chat_admin"): self.chat_admin,
+                ("POST", "chat_group"): self.chat_group,
+                ("GET", "chat_push_state"): self.chat_push_state,
+                ("POST", "chat_push"): self.chat_push,
                 ("POST", "team_mentor"): self.team_mentor,
                 ("POST", "mentor_avail"): self.mentor_avail,
                 ("POST", "mentor_away"): self.mentor_away,
@@ -1560,9 +1648,17 @@ class handler(BaseHTTPRequestHandler):
             self._set_json("chat:channels", chans)
         return chans
 
-    def _chat_channel(self, ch_id, actor=None, posting=False):
+    @staticmethod
+    def _chat_sees(ch, actor):
+        """Public channels: everyone. Group chats: their members, and the coach always."""
+        if ch.get("archived"):
+            return False
+        members = ch.get("members")
+        return members is None or actor["role"] == "coach" or actor["u"] in members
+
+    def _chat_channel(self, ch_id, actor, posting=False):
         ch = next((c for c in self._chat_channels() if c["id"] == ch_id), None)
-        if not ch or ch.get("archived"):
+        if not ch or not self._chat_sees(ch, actor):
             raise ApiError(404, "That channel doesn't exist.")
         if posting and actor:
             if ch.get("readonly") and actor["role"] == "kid":
@@ -1646,7 +1742,9 @@ class handler(BaseHTTPRequestHandler):
     def chat_sync(self):
         """GET: cheap poll. Channel list with change counters and newest ids, plus my mention count."""
         actor = self._chat_actor()
-        chans = [c for c in self._chat_channels() if not c.get("archived")]
+        chans = [c for c in self._chat_channels() if self._chat_sees(c, actor)]
+        if self.query.get("vis") == "1":   # the chat is open on screen: no push for this person
+            self.store.cmd("SET", PREFIX + "chat:active:" + actor["u"], "1", "EX", 20)
         keys = [PREFIX + "chat:rev:" + c["id"] for c in chans] + [PREFIX + "chat:last:" + c["id"] for c in chans]
         keys.append(PREFIX + "chat:menc:" + actor["u"])
         raw = self.store.cmd("MGET", *keys)
@@ -1660,7 +1758,7 @@ class handler(BaseHTTPRequestHandler):
     def chat_channel(self):
         """GET ?ch=<id>: the newest messages of a channel and its pinned messages."""
         actor = self._chat_actor()
-        ch = self._chat_channel(self.query.get("ch"))
+        ch = self._chat_channel(self.query.get("ch"), actor)
         ids = self.store.cmd("LRANGE", PREFIX + "chat:ch:" + ch["id"], -CHAT_PAGE, -1) or []
         pins = self._get_json("chat:pins:" + ch["id"]) or []
         msgs = self._chat_msgs(ids)
@@ -1670,8 +1768,9 @@ class handler(BaseHTTPRequestHandler):
 
     def chat_thread(self):
         """GET ?id=<root>: a message and all its replies."""
-        self._chat_actor()
+        actor = self._chat_actor()
         root = self._chat_msg(self.query.get("id"))
+        self._chat_channel(root["ch"], actor)
         ids = self.store.cmd("LRANGE", PREFIX + "chat:th:%d" % root["id"], 0, -1) or []
         self._send(200, {"root": root, "replies": self._chat_msgs(ids)})
 
@@ -1681,8 +1780,9 @@ class handler(BaseHTTPRequestHandler):
 
     def chat_img(self):
         """GET ?id=<message id>: the photo as a data: URL."""
-        self._chat_actor()
+        actor = self._chat_actor()
         msg = self._chat_msg(self.query.get("id"))
+        self._chat_channel(msg["ch"], actor)
         data = self.store.cmd("GET", PREFIX + "chat:img:%d" % msg["id"]) if msg.get("img") else None
         if not data:
             raise ApiError(404, "That photo is no longer available.")
@@ -1692,17 +1792,20 @@ class handler(BaseHTTPRequestHandler):
         """GET: recent messages that @mention me."""
         actor = self._chat_actor()
         ids = self.store.cmd("LRANGE", PREFIX + "chat:men:" + actor["u"], 0, -1) or []
-        msgs = [m for m in self._chat_msgs(list(reversed(ids))) if not m.get("deleted")]
+        seen = {c["id"] for c in self._chat_channels() if self._chat_sees(c, actor)}
+        msgs = [m for m in self._chat_msgs(list(reversed(ids))) if not m.get("deleted") and m["ch"] in seen]
         self._send(200, {"messages": msgs})
 
     def chat_search(self):
         """GET ?q=words: newest matching messages (text and poll questions) across channels."""
-        self._chat_actor()
+        actor = self._chat_actor()
         words = [w for w in (self.query.get("q") or "").lower().split() if w][:5]
         if not words:
             raise ApiError(400, "Type something to search for.")
         hits = []
         for ch in self._chat_channels():
+            if not self._chat_sees(ch, actor):
+                continue
             ids = self.store.cmd("LRANGE", PREFIX + "chat:ch:" + ch["id"], 0, -1) or []
             roots = self._chat_msgs(ids)
             reply_ids = []
@@ -1806,25 +1909,212 @@ class handler(BaseHTTPRequestHandler):
             self.store.cmd("LTRIM", key, -CHAT_KEEP, -1)
             self.store.cmd("SET", PREFIX + "chat:last:" + ch["id"], msg["id"])
         # @mentions (only people on the team; never yourself)
+        members = {m["u"].lower() for m in self._chat_members()}
+        if ch.get("members") is not None:
+            members &= {u.lower() for u in ch["members"]} | {"coach"}
         handles = {h.lower() for h in re.findall(r"@([A-Za-z0-9_.-]{2,24})", text)}
+        targets = set()
         if handles:
-            members = {m["u"].lower() for m in self._chat_members()}
             everyone = "here" in handles or "team" in handles
-            if everyone and actor["role"] == "kid":
-                everyone = False  # only coach / mentors can ping everyone
-            targets = members if everyone else (handles & members)
-            for u in sorted(targets - {actor["u"].lower()}):
+            if everyone and actor["role"] == "kid" and ch.get("members") is None:
+                everyone = False  # in public channels only coach / mentors can ping everyone
+            targets = (members if everyone else (handles & members)) - {actor["u"].lower()}
+            for u in sorted(targets):
                 self.store.cmd("INCR", PREFIX + "chat:menc:" + u)
                 self.store.cmd("RPUSH", PREFIX + "chat:men:" + u, msg["id"])
                 self.store.cmd("LTRIM", PREFIX + "chat:men:" + u, -CHAT_MENTIONS_KEEP, -1)
         self._chat_bump(ch["id"])
+        try:
+            self._chat_push(ch, msg, members - {actor["u"].lower()}, targets, parent)
+        except Exception:  # a push problem never loses the message
+            pass
         self._send(200, {"ok": True, "message": msg})
+
+    # --- group chats: anyone can start one with chosen people; the coach is always in it
+
+    def chat_group(self):
+        """POST {op: create (name, members) | edit (id, name, members) | leave (id) | archive (id)}."""
+        actor = self._chat_actor()
+        if actor["role"] == "kid" and actor["u"] in (self.store.cmd("SMEMBERS", PREFIX + "chat:muted") or []):
+            raise ApiError(403, "The coach has paused your chat for now.")
+        op = self.body.get("op")
+        chans = self._chat_channels()
+        known = {m["u"]: m for m in self._chat_members() if m["u"] != "coach"}
+
+        def pick_members():
+            raw = self.body.get("members")
+            if not isinstance(raw, list):
+                raise ApiError(400, "Pick who is in the group.")
+            chosen = {str(u).lower() for u in raw if str(u).lower() in known}
+            if actor["role"] != "coach":
+                chosen.add(actor["u"])
+            if len(chosen - {actor["u"]}) < 1:
+                raise ApiError(400, "Pick at least one other person for the group.")
+            return sorted(chosen)
+
+        def name_of():
+            name = clean_text(self.body.get("name"), 30)
+            if not name:
+                raise ApiError(400, "Give the group a name, e.g. Robot squad.")
+            return name
+
+        if op == "create":
+            mine = [c for c in chans if c.get("members") is not None and c.get("createdBy") == actor["u"] and not c.get("archived")]
+            if actor["role"] != "coach" and len(mine) >= CHAT_GROUPS_PER_USER:
+                raise ApiError(400, "You already have %d groups. Archive one first." % CHAT_GROUPS_PER_USER)
+            if len([c for c in chans if not c.get("archived")]) >= CHAT_MAX_CHANNELS:
+                raise ApiError(400, "There are too many channels. Ask the coach to archive old ones.")
+            ch = {"id": secrets.token_hex(4), "name": name_of(), "topic": "", "members": pick_members(),
+                  "createdBy": actor["u"], "createdByName": actor["name"], "at": int(time.time())}
+            chans.append(ch)
+        else:
+            ch = next((c for c in chans if c["id"] == self.body.get("id") and c.get("members") is not None), None)
+            if not ch or not self._chat_sees(ch, actor):
+                raise ApiError(404, "That group doesn't exist.")
+            owner = actor["role"] == "coach" or ch.get("createdBy") == actor["u"]
+            if op == "edit":
+                if not owner:
+                    raise ApiError(403, "Only the person who made the group (or the coach) can change it.")
+                ch["name"] = name_of()
+                members = pick_members()
+                if ch.get("createdBy") in known and ch["createdBy"] not in members and actor["role"] != "coach":
+                    members.append(ch["createdBy"])
+                ch["members"] = sorted(set(members))
+            elif op == "leave":
+                if actor["u"] not in ch["members"]:
+                    raise ApiError(400, "You're not in this group.")
+                ch["members"] = [u for u in ch["members"] if u != actor["u"]]
+                if not ch["members"]:
+                    ch["archived"] = True
+            elif op == "archive":
+                if not owner:
+                    raise ApiError(403, "Only the person who made the group (or the coach) can archive it.")
+                ch["archived"] = True
+            else:
+                raise ApiError(400, "Bad request.")
+        self._set_json("chat:channels", chans)
+        self._chat_bump(ch["id"])
+        self._send(200, {"ok": True, "channel": ch})
+
+    # --- push notifications (laptops, phones, iPads)
+
+    def _push_vapid(self):
+        rec = self._get_json("push:vapid")
+        if not rec:
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.hazmat.primitives import serialization
+            key = ec.generate_private_key(ec.SECP256R1())
+            pub = key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+            rec = {"priv": b64u(key.private_numbers().private_value.to_bytes(32, "big")), "pub": b64u(pub)}
+            self.store.cmd("SET", PREFIX + "push:vapid", json.dumps(rec), "NX")
+            rec = self._get_json("push:vapid") or rec
+        return int.from_bytes(b64u_dec(rec["priv"]), "big"), rec["pub"]
+
+    def chat_push_state(self):
+        """GET: the server's public key and my notification settings."""
+        actor = self._chat_actor()
+        try:
+            _, pub = self._push_vapid()
+        except ImportError:
+            pub = None
+        rec = self._get_json("push:subs:" + actor["u"]) or {}
+        self._send(200, {"key": pub, "mode": rec.get("mode", "all"), "devices": len(rec.get("subs", []))})
+
+    def chat_push(self):
+        """POST {op: subscribe (sub, mode) | unsubscribe (endpoint) | mode (mode) | test}."""
+        actor = self._chat_actor()
+        key = "push:subs:" + actor["u"]
+        rec = self._get_json(key) or {"mode": "all", "subs": []}
+        op = self.body.get("op")
+        if op == "subscribe":
+            sub = self.body.get("sub")
+            try:
+                endpoint = sub["endpoint"]
+                keys = {"p256dh": str(sub["keys"]["p256dh"])[:200], "auth": str(sub["keys"]["auth"])[:100]}
+            except (TypeError, KeyError):
+                raise ApiError(400, "Bad subscription.")
+            if not (isinstance(endpoint, str) and len(endpoint) < 1000 and push_endpoint_ok(endpoint)):
+                raise ApiError(400, "This browser's push service isn't supported.")
+            rec["subs"] = [x for x in rec["subs"] if x["endpoint"] != endpoint][-(PUSH_MAX_DEVICES - 1):]
+            rec["subs"].append({"endpoint": endpoint, "keys": keys, "at": int(time.time()),
+                                "ua": clean_text(self.headers.get("User-Agent"), 120)})
+        elif op == "unsubscribe":
+            rec["subs"] = [x for x in rec["subs"] if x["endpoint"] != self.body.get("endpoint")]
+        elif op != "mode" and op != "test":
+            raise ApiError(400, "Bad request.")
+        if op in ("subscribe", "mode") and self.body.get("mode") in ("all", "mentions", "off"):
+            rec["mode"] = self.body["mode"]
+        self._set_json(key, rec)
+        sent = None
+        if op == "test":
+            if not rec["subs"]:
+                raise ApiError(400, "Turn on notifications on this device first.")
+            sent = self._push_to({actor["u"]: rec}, {"title": "Team Chat", "body": "Notifications are working! \U0001F389",
+                                                     "url": "fll-chat.html", "tag": "test"})
+        self._send(200, {"ok": True, "mode": rec["mode"], "devices": len(rec["subs"]), "sent": sent})
+
+    def _push_to(self, recs, note):
+        """Send one notification to every device in {user: record}. Drops dead subscriptions."""
+        try:
+            priv, pub = self._push_vapid()
+        except ImportError:
+            return 0
+        payload = json.dumps(note).encode()[:3000]
+        jobs = [(u, sub) for u, rec in recs.items() for sub in rec.get("subs", [])]
+        if not jobs:
+            return 0
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(10, len(jobs))) as pool:
+            results = list(pool.map(lambda j: (j[0], j[1]["endpoint"], push_send(j[1], payload, priv, pub)), jobs))
+        dead = {}
+        for u, endpoint, status in results:
+            if status in (404, 410):
+                dead.setdefault(u, set()).add(endpoint)
+        for u, gone in dead.items():
+            rec = recs[u]
+            rec["subs"] = [x for x in rec["subs"] if x["endpoint"] not in gone]
+            self._set_json("push:subs:" + u, rec)
+        return sum(1 for _, _, status in results if 200 <= status < 300)
+
+    def _chat_push(self, ch, msg, people, mentioned, parent):
+        """Notify everyone who can see the channel (except people with the chat open right now)."""
+        people = sorted(people)
+        if not people:
+            return
+        raw = self.store.cmd("MGET", *([PREFIX + "push:subs:" + u for u in people] +
+                                        [PREFIX + "chat:active:" + u for u in people]))
+        n = len(people)
+        recs = {}
+        group = ch.get("members") is not None
+        for i, u in enumerate(people):
+            if not raw[i] or raw[n + i]:
+                continue
+            rec = json.loads(raw[i])
+            mode = rec.get("mode", "all")
+            if mode == "off" or (mode == "mentions" and not (u in mentioned or group)):
+                continue
+            if rec.get("subs"):
+                recs[u] = rec
+        if not recs:
+            return
+        where = ch["name"] if group else "#" + ch["name"]
+        if msg.get("poll"):
+            body = "\U0001F4CA " + msg["poll"]["q"]
+        elif msg.get("text"):
+            body = msg["text"]
+        else:
+            body = "\U0001F4F7 Photo"
+        if parent:
+            body = "(in a thread) " + body
+        self._push_to(recs, {"title": msg["name"] + " in " + where, "body": body[:180],
+                             "url": "fll-chat.html?ch=" + ch["id"] + ("&t=%d" % parent["id"] if parent else ""),
+                             "tag": "ch-" + ch["id"]})
 
     def chat_edit(self):
         """POST {id, op: edit (text) | delete | react (emoji) | vote (option) | pin | unpin}."""
         actor = self._chat_actor()
         msg = self._chat_msg(self.body.get("id"))
-        ch = self._chat_channel(msg["ch"])
+        ch = self._chat_channel(msg["ch"], actor)
         op = self.body.get("op")
         mine = msg["u"] == actor["u"]
         if msg.get("deleted") and op != "unpin":
