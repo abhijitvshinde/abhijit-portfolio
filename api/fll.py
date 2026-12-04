@@ -421,6 +421,7 @@ class handler(BaseHTTPRequestHandler):
                 ("POST", "team_parent"): self.team_parent,
                 ("POST", "team_meeting"): self.team_meeting,
                 ("POST", "team_emails"): self.team_emails,
+                ("POST", "team_email_test"): self.team_email_test,
                 ("POST", "team_mentor"): self.team_mentor,
                 ("POST", "mentor_avail"): self.mentor_avail,
                 ("POST", "mentor_away"): self.mentor_away,
@@ -1231,11 +1232,22 @@ class handler(BaseHTTPRequestHandler):
         raw = re.split(r"[\s,;]+", os.environ.get("PARENT_EMAILS", ""))
         return [e for e in raw if e and EMAIL_RE.match(e)][:MAX_NOTIFY_EMAILS]
 
-    def _notify_parents(self, m, kind, by):
+    def team_email_test(self):
+        """Coach: {to} sends a sample session email to that one address (not to parents)."""
+        self._require("coach")
+        to = str(self.body.get("to") or "").strip()
+        if not EMAIL_RE.match(to):
+            raise ApiError(400, "Type the email address to send the test to.")
+        sample = {"type": "meeting", "title": "Test session (not real)", "status": "proposed",
+                  "date": time.strftime("%Y-%m-%d"), "start": "16:00", "end": "18:00",
+                  "place": "Test only", "note": "This is a test email from Team Corner"}
+        self._send(200, {"ok": True, "notified": self._notify_parents(sample, "new", "Coach", [to])})
+
+    def _notify_parents(self, m, kind, by, recipients=None):
         """Email every parent on the list about a session. Returns {sent} or {error}; never raises,
         so a mail problem never loses the saved session."""
         key = os.environ.get("RESEND_API_KEY", "").strip()
-        emails = self._notify_emails()
+        emails = recipients if recipients is not None else self._notify_emails()
         if not key:
             return {"error": "Email is not set up yet (no RESEND_API_KEY)."}
         if not emails:
