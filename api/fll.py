@@ -83,6 +83,7 @@ MAX_PM_NOTES = 30
 PM_PRIORITY = {"low", "normal", "high"}
 MAX_PM_TASKS = 400
 MAX_PM_POSTS = 80
+PM_MAX_SPOTS = 20
 # Logins that are not real team members (left out of availability counts and grids).
 TEAM_EXCLUDE = {"demo"}
 TEAM_TZ = "America/New_York"
@@ -3182,6 +3183,25 @@ class handler(BaseHTTPRequestHandler):
             if status not in PM_STATUS:
                 raise ApiError(400, "Bad status.")
             task["status"] = status
+        elif op == "signup":
+            # Parent sign-up task: a family (child's login, as Mother/Father) takes or gives up a spot.
+            if role != "kid":
+                raise ApiError(403, "Parents sign up with their child's login.")
+            if self.body.get("parent") not in ("mother", "father"):
+                raise ApiError(400, "Pick Mother or Father first (tap “change” at the top).")
+            spots = int(task.get("spots") or 0)
+            if spots < 1:
+                raise ApiError(400, "This task isn't open for parent sign-up.")
+            me = "parent:" + username
+            people = list(task.get("assignees", []))
+            if self.body.get("join"):
+                if me not in people:
+                    if sum(1 for a in people if a.startswith("parent:")) >= spots:
+                        raise ApiError(409, "Sorry, all spots on this task are taken.")
+                    people.append(me)
+            else:
+                people = [a for a in people if a != me]
+            task["assignees"] = sorted(set(people))
         elif op in ("add", "update"):
             if op == "update":
                 need_area(task["area"])
@@ -3208,9 +3228,17 @@ class handler(BaseHTTPRequestHandler):
             priority = self.body.get("priority") or "normal"
             if priority not in PM_PRIORITY:
                 raise ApiError(400, "Bad priority.")
+            # Parent sign-up spots: 0 = not a sign-up task; otherwise at least 1 (max PM_MAX_SPOTS).
+            try:
+                spots = int(self.body.get("spots") or 0)
+            except (TypeError, ValueError):
+                raise ApiError(400, "Bad number of spots.")
+            spots = max(0, min(spots, PM_MAX_SPOTS))
+            if spots and sum(1 for a in assignees if str(a).startswith("parent:")) > spots:
+                raise ApiError(400, "More families are on this task than spots. Add spots or remove a family.")
             task.update({"area": area, "title": title, "desc": clean_text(self.body.get("desc"), 400),
                          "assignees": sorted(set(assignees)), "start": start, "end": end,
-                         "status": status, "priority": priority, "key": bool(self.body.get("key"))})
+                         "status": status, "priority": priority, "key": bool(self.body.get("key")), "spots": spots})
         else:
             raise ApiError(400, "Bad request.")
         if op != "remove":
