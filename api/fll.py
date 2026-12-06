@@ -2061,7 +2061,7 @@ class handler(BaseHTTPRequestHandler):
         if not ch or not self._chat_sees(ch, actor):
             raise ApiError(404, "That channel doesn't exist.")
         if posting and actor:
-            if ch.get("readonly") and actor["role"] == "kid":
+            if ch.get("readonly") and actor["role"] == "kid" and actor["u"] not in (ch.get("posters") or []):
                 raise ApiError(403, "Only the coach and mentors post in #" + ch["name"] + ". You can react with emoji.")
             if actor["role"] == "kid" and actor["u"] in (self.store.cmd("SMEMBERS", PREFIX + "chat:muted") or []):
                 raise ApiError(403, "The coach has paused your chat for now.")
@@ -2644,6 +2644,17 @@ class handler(BaseHTTPRequestHandler):
             if len([c for c in chans if not c.get("archived")]) <= 1:
                 raise ApiError(400, "Keep at least one channel.")
             ch["archived"] = True
+            self._set_json("chat:channels", chans)
+        elif op == "posters":
+            # Announcement-style channel: which students may post there besides coach and mentors.
+            ch = next((c for c in chans if c["id"] == self.body.get("id")), None)
+            if not ch:
+                raise ApiError(404, "That channel doesn't exist.")
+            raw = self.body.get("posters")
+            if not isinstance(raw, list):
+                raise ApiError(400, "Bad request.")
+            kids = set(self._team_members())
+            ch["posters"] = sorted({str(u).lower() for u in raw} & kids)
             self._set_json("chat:channels", chans)
         elif op in ("mute", "unmute"):
             u = clean_text(self.body.get("u"), 40).lower()
