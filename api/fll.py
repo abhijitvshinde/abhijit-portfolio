@@ -2075,8 +2075,10 @@ class handler(BaseHTTPRequestHandler):
         if not ch or not self._chat_sees(ch, actor):
             raise ApiError(404, "That channel doesn't exist.")
         if posting and actor:
-            if ch.get("readonly") and actor["role"] == "kid" and actor["u"] not in (ch.get("posters") or []):
-                raise ApiError(403, "Only the coach and mentors post in #" + ch["name"] + ". You can react with emoji.")
+            # Announcement channels: only the coach, Captain and Vice Captain post (thread replies are fine).
+            if ch.get("readonly") and not self.body.get("parent") and not self._chat_can_plan(actor):
+                raise ApiError(403, "Only the coach, captain and vice captain post in #" + ch["name"] +
+                               ". You can react or reply in a thread.")
             if actor["role"] == "kid" and actor["u"] in (self.store.cmd("SMEMBERS", PREFIX + "chat:muted") or []):
                 raise ApiError(403, "The coach has paused your chat for now.")
         return ch
