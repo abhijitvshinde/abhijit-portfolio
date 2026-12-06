@@ -1514,6 +1514,7 @@ class handler(BaseHTTPRequestHandler):
                     kids[n] = {"name": json.loads(u_raw)["name"], "avail": json.loads(a_raw) if a_raw else {},
                                "away": json.loads(w_raw) if w_raw else []}
         return {"today": today.isoformat(), "meetings": meetings, "vols": vols,
+                "tasks": [t for t in (self._get_json("pm:tasks") or []) if t.get("status") not in ("done", "abandoned")],
                 "counts": self._counts(meetings) if meetings else {}, "kids": kids}
 
     @staticmethod
@@ -1589,6 +1590,19 @@ class handler(BaseHTTPRequestHandler):
                 line = "No vacation dates on file. If " + kid["name"] + " will be away (trips, holidays, other events), please add the dates."
             text += [line, ""]
             html.append("<p>" + E(line) + "</p>")
+
+        if kid:
+            mine = [t for t in data.get("tasks", []) if "parent:" + kid_u in t.get("assignees", [])]
+            if mine:
+                text.append("YOUR TEAM TASKS")
+                html.append('<h3 style="margin:18px 0 6px">Your team tasks</h3><ul style="padding-left:18px;margin:0">')
+                for t in mine:
+                    late = t["end"] < data["today"]
+                    line = t["title"] + " – due " + self._fmt_day(t["end"]) + (" (overdue)" if late else "")
+                    text.append("  " + line)
+                    html.append("<li>" + E(line) + "</li>")
+                text.append("")
+                html.append("</ul><p>Mark them done in Team Corner → Tasks.</p>")
 
         text.append("UPCOMING SESSIONS")
         html.append('<h3 style="margin:18px 0 6px">Upcoming sessions</h3>')
@@ -2764,8 +2778,9 @@ class handler(BaseHTTPRequestHandler):
                     notes.pop(0)
                 notes.append({"id": secrets.token_hex(4), "u": username, "by": name, "text": text, "at": int(time.time())})
         elif op == "status":
-            # Assignees can always move their own task along.
-            if username not in task.get("assignees", []) and task["area"] not in rights["areas"]:
+            # Assignees can always move their own task along (a family's task: their child's login).
+            mine = username in task.get("assignees", []) or ("parent:" + username) in task.get("assignees", [])
+            if not mine and task["area"] not in rights["areas"]:
                 raise ApiError(403, "Only the people on this task (or the leads) can change its status.")
             status = self.body.get("status")
             if status not in PM_STATUS:
@@ -2785,10 +2800,12 @@ class handler(BaseHTTPRequestHandler):
             end = self._date(self.body.get("end"), "end date")
             if end < start:
                 raise ApiError(400, "The end date is before the start date.")
-            members = set(self._team_members())
+            kids = self._team_members()
+            members = set(kids) | {"parent:" + k for k in kids}   # "parent:<kid>" = that child's parents
             assignees = self.body.get("assignees") or []
             if not isinstance(assignees, list) or any(a not in members for a in assignees):
                 raise ApiError(400, "Unknown team member.")
+            before = set(task.get("assignees", []))
             status = self.body.get("status") or task.get("status", "not_started")
             if status not in PM_STATUS:
                 raise ApiError(400, "Bad status.")
@@ -2805,7 +2822,52 @@ class handler(BaseHTTPRequestHandler):
             task["updatedBy"] = name
         tasks.sort(key=lambda t: (t["end"], t["start"], t.get("code", "")))
         self._set_json("pm:tasks", tasks)
-        self._send(200, {"ok": True, "tasks": tasks})
+        reply = {"ok": True, "tasks": tasks}
+        if op in ("add", "update"):
+            new_families = sorted(a[7:] for a in set(task["assignees"]) - before if a.startswith("parent:"))
+            if new_families:
+                reply["emailed"] = self._email_task_families(task, new_families, name)
+        self._send(200, reply)
+
+    def _email_task_families(self, task, kids, by):
+        """Tell each family (their linked emails) about a task assigned to them."""
+        key = os.environ.get("RESEND_API_KEY", "").strip()
+        mapping = self._get_json("team:email_kids") or {}
+        if not key:
+            return {"error": "Email is not set up yet."}
+        sender = os.environ.get("NOTIFY_FROM", "").strip() or NOTIFY_FROM_DEFAULT
+        out, sent, missing = [], 0, []
+        names = {}
+        for k in kids:
+            u = self._get_json("user:" + k) or {}
+            names[k] = u.get("name", k)
+            emails = [e for e, kid in mapping.items() if kid == k]
+            if not emails:
+                missing.append(names[k])
+                continue
+            lines = ["Hi " + names[k] + "'s family,", "",
+                     by + " assigned a team task to you:", "",
+                     task["title"] + " (" + task.get("code", "") + ")",
+                     "Area: " + PM_AREAS.get(task.get("area"), task.get("area", "")),
+                     "Due: " + self._fmt_day(task["end"]) + " (start " + self._fmt_day(task["start"]) + ")"]
+            if task.get("desc"):
+                lines += ["", task["desc"]]
+            lines += ["", "See it and mark it done in Team Corner → Tasks (log in with " + names[k] + "'s FLL login):",
+                      "https://www.mechanicalmasters67741.com/apps/fll-team.html", "",
+                      "Thank you! – Mechanical Masters #67741", "Please don't reply to this email; contact the coach directly."]
+            out.append({"from": sender, "to": emails, "subject": "Team task for you: " + task["title"], "text": "\n".join(lines)})
+            sent += len(emails)
+        if out:
+            url = os.environ.get("RESEND_API_URL", "https://api.resend.com/emails").rstrip("/") + "/batch"
+            try:
+                req = urllib.request.Request(url, data=json.dumps(out).encode(), method="POST", headers={
+                    "Authorization": "Bearer " + key, "Content-Type": "application/json",
+                    "User-Agent": "mechanical-masters-team/1.0"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    r.read()
+            except Exception as e:
+                return {"error": "Email failed: " + type(e).__name__, "noEmail": missing}
+        return {"sent": sent, "noEmail": missing}
 
     def pm_post(self):
         """Hand out team posts. {op: add, username, title, area (area key or "all"), assign}
