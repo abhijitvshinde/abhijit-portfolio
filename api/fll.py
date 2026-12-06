@@ -2342,7 +2342,48 @@ class handler(BaseHTTPRequestHandler):
             self._chat_push(ch, msg, members - {actor["u"].lower()}, targets, parent)
         except Exception:  # a push problem never loses the message
             pass
-        self._send(200, {"ok": True, "message": msg})
+        reply = {"ok": True, "message": msg}
+        if ch.get("readonly") and ch.get("members") is None and not parent:
+            try:
+                reply["emailed"] = self._email_announcement(ch, msg)
+            except Exception as e:  # an email problem never loses the message
+                reply["emailed"] = {"error": "Email failed: " + type(e).__name__}
+        self._send(200, reply)
+
+    def _email_announcement(self, ch, msg):
+        """New post in an announcements channel: email every parent (BCC)."""
+        from html import escape as E
+        emails = self._notify_emails()
+        if not emails:
+            return {"error": "No parent emails saved yet."}
+        chat_url = "https://www.mechanicalmasters67741.com/apps/fll-chat.html?ch=" + ch["id"]
+        body = msg.get("text") or ""
+        first = re.sub(r"\s+", " ", body).strip()
+        if msg.get("poll"):
+            first = first or ("Poll: " + msg["poll"]["q"])
+        subject = "Mechanical Masters announcement: " + ((first[:70] + "…") if len(first) > 70 else (first or "new photo"))
+        lines = [msg["name"] + " posted in #" + ch["name"] + ":", ""]
+        if body:
+            lines.append(body)
+        if msg.get("poll"):
+            lines += ["", "Poll: " + msg["poll"]["q"]] + ["  - " + o["t"] for o in msg["poll"]["options"]]
+            lines.append("Vote in Team Chat.")
+        if msg.get("img"):
+            lines += ["", "(Includes a photo – see it in Team Chat.)"]
+        lines += ["", "Open Team Chat (log in with your child's FLL login): " + chat_url, "",
+                  "Mechanical Masters #67741 – please don't reply to this email; contact the coach directly."]
+        text = "\n".join(lines)
+        page = ('<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#0f172a;max-width:640px">'
+                '<p style="color:#64748b;margin:0 0 6px">' + E(msg["name"]) + " posted in <b>#" + E(ch["name"]) + "</b>:</p>"
+                '<div style="border-left:4px solid #a3e635;padding:8px 14px;background:#f8fafc;border-radius:6px;white-space:pre-wrap">'
+                + E(body or "") +
+                ("<p><b>Poll: " + E(msg["poll"]["q"]) + "</b></p><ul>" + "".join("<li>" + E(o["t"]) + "</li>" for o in msg["poll"]["options"]) + "</ul>"
+                 if msg.get("poll") else "") +
+                ("<p><i>Includes a photo – see it in Team Chat.</i></p>" if msg.get("img") else "") + "</div>"
+                '<p><a href="' + chat_url + '" style="display:inline-block;padding:10px 16px;border-radius:8px;background:#a3e635;color:#020617;'
+                'text-decoration:none;font-weight:700">Open Team Chat</a></p>'
+                '<p style="color:#64748b;font-size:12px">Log in with your child&#8217;s FLL login. Please don&#8217;t reply to this email; contact the coach directly.</p></div>')
+        return self._resend_batch([{"bcc": emails, "subject": subject, "text": text, "html": page}])
 
     # --- group chats: anyone can start one with chosen people; the coach is always in it
 
