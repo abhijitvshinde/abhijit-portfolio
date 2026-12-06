@@ -91,6 +91,11 @@ TEAM_HUB_URL = "https://www.mechanicalmasters67741.com/team-hub.html"
 EMAIL_RE = re.compile(r"^[^@\s<>,;\"]{1,64}@[A-Za-z0-9.-]{1,180}\.[A-Za-z]{2,24}$")
 MAX_NOTIFY_EMAILS = 100
 REMIND_DAYS = 21
+FORM_TYPES = {"short", "long", "choice", "checks", "dropdown", "scale", "date"}
+FORM_AUDIENCE = {"everyone", "students", "parents", "mentors"}
+FORM_MAX = 100
+FORM_MAX_QUESTIONS = 40
+FORM_MAX_OPTIONS = 15
 MAX_PARENT_ADDED = 60
 
 # team chat
@@ -567,6 +572,11 @@ class handler(BaseHTTPRequestHandler):
                 ("POST", "chat_edit"): self.chat_edit,
                 ("POST", "chat_admin"): self.chat_admin,
                 ("POST", "chat_group"): self.chat_group,
+                ("GET", "forms_list"): self.forms_list,
+                ("GET", "form_get"): self.form_get,
+                ("GET", "form_results"): self.form_results,
+                ("POST", "form_save"): self.form_save,
+                ("POST", "form_respond"): self.form_respond,
                 ("GET", "chat_push_state"): self.chat_push_state,
                 ("POST", "chat_push"): self.chat_push,
                 ("POST", "team_mentor"): self.team_mentor,
@@ -2360,7 +2370,7 @@ class handler(BaseHTTPRequestHandler):
             return {"error": "No parent emails saved yet."}
         chat_url = "https://www.mechanicalmasters67741.com/apps/fll-chat.html?ch=" + ch["id"]
         body = msg.get("text") or ""
-        first = re.sub(r"\s+", " ", body).strip()
+        first = re.sub(r"\s+", " ", body.split("\n")[0]).strip()
         if msg.get("poll"):
             first = first or ("Poll: " + msg["poll"]["q"])
         subject = "Mechanical Masters announcement: " + ((first[:70] + "…") if len(first) > 70 else (first or "new photo"))
@@ -2726,6 +2736,258 @@ class handler(BaseHTTPRequestHandler):
     def chat_admin_state(self):
         self._require("coach")
         self._send(200, {"muted": self.store.cmd("SMEMBERS", PREFIX + "chat:muted") or []})
+
+    # --- forms (fll-forms.html): Google-Forms style questions for the team.
+    #     Created by the coach, Captain or Vice Captain. Anyone logged in answers (students,
+    #     parents through their child's login, mentors). Results: the coach always; the
+    #     Captain / Vice Captain for their own forms, and for the coach's forms only when
+    #     the coach chose to share them.
+    #   forms:index          JSON list of form ids (newest first)
+    #   form:<id>            the form (questions, settings)
+    #   form:rs:<id>         set of response keys ("<login>|<who>")
+    #   form:r:<id>:<key>    one response
+
+    def _form_actor(self):
+        actor = self._chat_actor()
+        actor["canCreate"] = self._chat_can_plan(actor)
+        return actor
+
+    def _form_sees_results(self, form, actor):
+        if actor["role"] == "coach":
+            return True
+        if not actor.get("canCreate"):
+            return False
+        return form.get("byRole") != "coach" or bool(form.get("shareResults"))
+
+    def _form_can_edit(self, form, actor):
+        return actor["role"] == "coach" or (actor.get("canCreate") and form.get("byRole") != "coach")
+
+    def _form_get(self, form_id):
+        if not isinstance(form_id, str) or not ID_RE.match(form_id):
+            raise ApiError(400, "Bad form.")
+        form = self._get_json("form:" + form_id)
+        if not form or form.get("deleted"):
+            raise ApiError(404, "That form no longer exists.")
+        return form
+
+    def _form_clean(self, raw):
+        """Validate the builder's questions."""
+        if not isinstance(raw, list) or not raw:
+            raise ApiError(400, "Add at least one question.")
+        if len(raw) > FORM_MAX_QUESTIONS:
+            raise ApiError(400, "Too many questions (the limit is %d)." % FORM_MAX_QUESTIONS)
+        out, seen = [], set()
+        for q in raw:
+            if not isinstance(q, dict):
+                raise ApiError(400, "Bad question.")
+            kind = q.get("type")
+            if kind not in FORM_TYPES:
+                raise ApiError(400, "Unknown question type.")
+            label = clean_text(q.get("label"), 200)
+            if not label:
+                raise ApiError(400, "Every question needs a title.")
+            qid = q.get("id") if isinstance(q.get("id"), str) and ID_RE.match(q.get("id")) else secrets.token_hex(4)
+            if qid in seen:
+                qid = secrets.token_hex(4)
+            seen.add(qid)
+            item = {"id": qid, "type": kind, "label": label, "help": clean_text(q.get("help"), 200),
+                    "required": bool(q.get("required"))}
+            if kind in ("choice", "checks", "dropdown"):
+                opts = [clean_text(o, 100) for o in (q.get("options") or []) if isinstance(o, str)]
+                opts = list(dict.fromkeys(o for o in opts if o))[:FORM_MAX_OPTIONS]
+                if len(opts) < 2:
+                    raise ApiError(400, "“" + label[:40] + "” needs at least 2 choices.")
+                item["options"] = opts
+            out.append(item)
+        return out
+
+    def _form_public(self, form, actor, counts=None):
+        """What a list / fill view needs (no other people's answers)."""
+        return {k: form.get(k) for k in ("id", "title", "desc", "audience", "closes", "status", "byName", "byRole",
+                                         "created", "questions", "shareResults")} | {
+            "canEdit": self._form_can_edit(form, actor), "canResults": self._form_sees_results(form, actor),
+            "responses": counts}
+
+    def _form_open(self, form):
+        if form.get("status") != "open":
+            return False
+        closes = form.get("closes")
+        return not closes or self._team_today().isoformat() <= closes
+
+    def forms_list(self):
+        """GET: forms I can answer (open), plus forms I manage or can see results for."""
+        actor = self._form_actor()
+        ids = self._get_json("forms:index") or []
+        raw = self.store.cmd("MGET", *[PREFIX + "form:" + i for i in ids]) if ids else []
+        forms = [json.loads(r) for r in raw if r]
+        forms = [f for f in forms if not f.get("deleted")]
+        whos = ["self", "mother", "father"] if actor["role"] == "kid" else ["self"]
+        mine_keys = [PREFIX + "form:r:%s:%s|%s" % (f["id"], actor["u"], w) for f in forms for w in whos]
+        got = self.store.cmd("MGET", *mine_keys) if mine_keys else []
+        mine_raw = [any(got[i * len(whos):(i + 1) * len(whos)]) for i in range(len(forms))]
+        out = []
+        for f, mr in zip(forms, mine_raw):
+            visible = f.get("status") != "draft" or self._form_can_edit(f, actor)
+            if not visible:
+                continue
+            n = None
+            if self._form_sees_results(f, actor):
+                n = len(self.store.cmd("SMEMBERS", PREFIX + "form:rs:" + f["id"]) or [])
+            item = self._form_public(f, actor, n)
+            item.pop("questions", None)
+            item["open"] = self._form_open(f)
+            item["answered"] = bool(mr)
+            out.append(item)
+        self._send(200, {"forms": out, "me": {"role": actor["role"], "name": actor["name"], "u": actor["u"],
+                                               "canCreate": actor["canCreate"]}})
+
+    def form_get(self):
+        """GET ?id=: the form and my earlier answers (per "who": self / mother / father)."""
+        actor = self._form_actor()
+        form = self._form_get(self.query.get("id"))
+        if form.get("status") == "draft" and not self._form_can_edit(form, actor):
+            raise ApiError(404, "That form no longer exists.")
+        whos = ["self", "mother", "father"] if actor["role"] == "kid" else ["self"]
+        raw = self.store.cmd("MGET", *[PREFIX + "form:r:%s:%s|%s" % (form["id"], actor["u"], w) for w in whos])
+        mine = {w: json.loads(r)["answers"] for w, r in zip(whos, raw) if r}
+        out = self._form_public(form, actor)
+        out["open"] = self._form_open(form)
+        self._send(200, {"form": out, "mine": mine})
+
+    def form_save(self):
+        """POST {op: create | update | status (status) | delete, id?, title, desc, audience, closes,
+        questions, shareResults (coach only), announce}."""
+        actor = self._form_actor()
+        if not actor["canCreate"]:
+            raise ApiError(403, "Only the coach, captain and vice captain can make forms.")
+        op = self.body.get("op")
+        ids = self._get_json("forms:index") or []
+        if op == "create":
+            if len(ids) >= FORM_MAX:
+                raise ApiError(400, "Too many forms. Delete old ones first.")
+            form = {"id": secrets.token_hex(4), "by": actor["u"], "byName": actor["name"], "byRole": actor["role"],
+                    "created": int(time.time()), "status": "draft"}
+        else:
+            form = self._form_get(self.body.get("id"))
+            if not self._form_can_edit(form, actor):
+                raise ApiError(403, "Only the coach can change the coach's forms.")
+        was_open = form.get("status") == "open"
+        if op in ("create", "update"):
+            title = clean_text(self.body.get("title"), 100)
+            if not title:
+                raise ApiError(400, "Give the form a title.")
+            audience = self.body.get("audience") or "everyone"
+            if audience not in FORM_AUDIENCE:
+                raise ApiError(400, "Pick who the form is for.")
+            closes = self.body.get("closes") or ""
+            if closes:
+                closes = self._date(closes, "closing date")
+            form.update({"title": title, "desc": clean_text(self.body.get("desc"), 600), "audience": audience,
+                         "closes": closes, "questions": self._form_clean(self.body.get("questions")),
+                         "updated": int(time.time())})
+            if actor["role"] == "coach" and form.get("byRole") == "coach":
+                form["shareResults"] = bool(self.body.get("shareResults"))
+            if self.body.get("publish"):
+                form["status"] = "open"
+        elif op == "status":
+            st = self.body.get("status")
+            if st not in ("open", "closed", "draft"):
+                raise ApiError(400, "Bad status.")
+            form["status"] = st
+        elif op == "delete":
+            form["deleted"] = True
+            ids = [i for i in ids if i != form["id"]]
+        else:
+            raise ApiError(400, "Bad request.")
+        self._set_json("form:" + form["id"], form)
+        if op == "create":
+            ids.insert(0, form["id"])
+        self._set_json("forms:index", ids)
+        reply = {"ok": True, "form": self._form_public(form, actor)}
+        if form.get("status") == "open" and not was_open and self.body.get("announce") and not form.get("deleted"):
+            reply["announced"] = self._form_announce(form, actor)
+        self._send(200, reply)
+
+    def _form_announce(self, form, actor):
+        """Post the form link in #announcements (which also emails parents)."""
+        ch = next((c for c in self._chat_channels() if c.get("readonly") and c.get("members") is None
+                   and not c.get("archived")), None)
+        if not ch:
+            return {"error": "No announcements channel."}
+        who = {"students": "students", "parents": "parents", "mentors": "mentors"}.get(form.get("audience"), "everyone")
+        text = ("\U0001F4DD New form for " + who + ": " + form["title"] +
+                (" (please answer by " + self._fmt_day(form["closes"]) + ")" if form.get("closes") else "") +
+                "\nFill it in here: https://www.mechanicalmasters67741.com/apps/fll-forms.html?f=" + form["id"])
+        msg = {"ch": ch["id"], "u": actor["u"], "name": actor["name"], "role": actor["role"], "text": text,
+               "ts": int(time.time()), "reactions": {}, "id": int(self.store.cmd("INCR", PREFIX + "chat:seq"))}
+        self._chat_save(msg)
+        key = PREFIX + "chat:ch:" + ch["id"]
+        self.store.cmd("RPUSH", key, msg["id"])
+        self.store.cmd("LTRIM", key, -CHAT_KEEP, -1)
+        self.store.cmd("SET", PREFIX + "chat:last:" + ch["id"], msg["id"])
+        self._chat_bump(ch["id"])
+        try:
+            members = {m["u"].lower() for m in self._chat_members()} - {actor["u"].lower()}
+            self._chat_push(ch, msg, members, set(), None)
+        except Exception:
+            pass
+        out = {"posted": True}
+        try:
+            out["emailed"] = self._email_announcement(ch, msg)
+        except Exception as e:
+            out["emailed"] = {"error": type(e).__name__}
+        return out
+
+    def form_respond(self):
+        """POST {id, who: self|mother|father, answers: {questionId: value}}."""
+        actor = self._form_actor()
+        form = self._form_get(self.body.get("id"))
+        if not self._form_open(form):
+            raise ApiError(400, "This form is closed.")
+        who = self.body.get("who") or "self"
+        if who not in ("self", "mother", "father") or (who != "self" and actor["role"] != "kid"):
+            raise ApiError(400, "Bad request.")
+        raw = self.body.get("answers")
+        if not isinstance(raw, dict):
+            raise ApiError(400, "Bad answers.")
+        answers = {}
+        for q in form["questions"]:
+            v = raw.get(q["id"])
+            kind = q["type"]
+            if kind in ("short", "long"):
+                v = self._chat_text(v, 300 if kind == "short" else 3000) if isinstance(v, str) else ""
+            elif kind in ("choice", "dropdown"):
+                v = v if v in q["options"] else ""
+            elif kind == "checks":
+                v = [o for o in q["options"] if isinstance(v, list) and o in v]
+            elif kind == "scale":
+                v = int(v) if str(v) in ("1", "2", "3", "4", "5") else ""
+            elif kind == "date":
+                v = v if isinstance(v, str) and DATE_RE.match(v) else ""
+            if q.get("required") and (v == "" or v == []):
+                raise ApiError(400, "Please answer “" + q["label"][:60] + "”.")
+            if v not in ("", []):
+                answers[q["id"]] = v
+        name = actor["name"]
+        if actor["role"] == "kid" and who != "self":
+            parents = self._get_json("team:parents:" + actor["u"]) or {}
+            name = (parents.get(who) or ("Mother" if who == "mother" else "Father")) + " (" + actor["name"] + "'s " + ("mom" if who == "mother" else "dad") + ")"
+        rkey = "%s|%s" % (actor["u"], who)
+        self._set_json("form:r:%s:%s" % (form["id"], rkey), {"u": actor["u"], "who": who, "role": actor["role"],
+                                                             "name": name, "at": int(time.time()), "answers": answers})
+        self.store.cmd("SADD", PREFIX + "form:rs:" + form["id"], rkey)
+        self._send(200, {"ok": True})
+
+    def form_results(self):
+        """GET ?id=: every response (only for people allowed to see results)."""
+        actor = self._form_actor()
+        form = self._form_get(self.query.get("id"))
+        if not self._form_sees_results(form, actor):
+            raise ApiError(403, "The coach hasn't shared this form's results.")
+        keys = sorted(self.store.cmd("SMEMBERS", PREFIX + "form:rs:" + form["id"]) or [])
+        raw = self.store.cmd("MGET", *[PREFIX + "form:r:%s:%s" % (form["id"], k) for k in keys]) if keys else []
+        responses = sorted((json.loads(r) for r in raw if r), key=lambda r: r["at"])
+        self._send(200, {"form": self._form_public(form, actor, len(responses)), "responses": responses})
 
     # --- project board (fll-projects.html): posts (team roles) and tasks with a timeline
     #
