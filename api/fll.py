@@ -94,6 +94,7 @@ REMIND_DAYS = 21
 FORM_TYPES = {"short", "long", "choice", "checks", "dropdown", "scale", "date"}
 FORM_AUDIENCE = {"everyone", "students", "parents", "mentors"}
 FORM_MAX = 100
+AGENDA_SECTIONS = {"agenda", "bring", "reminders", "website", "forms", "closing"}
 FORM_MAX_QUESTIONS = 40
 FORM_MAX_OPTIONS = 15
 MAX_PARENT_ADDED = 60
@@ -573,6 +574,8 @@ class handler(BaseHTTPRequestHandler):
                 ("POST", "chat_admin"): self.chat_admin,
                 ("POST", "chat_group"): self.chat_group,
                 ("GET", "forms_list"): self.forms_list,
+                ("GET", "agenda_state"): self.agenda_state,
+                ("POST", "agenda_send"): self.agenda_send,
                 ("GET", "form_get"): self.form_get,
                 ("GET", "form_results"): self.form_results,
                 ("POST", "form_save"): self.form_save,
@@ -2937,6 +2940,94 @@ class handler(BaseHTTPRequestHandler):
         except Exception as e:
             out["emailed"] = {"error": type(e).__name__}
         return out
+
+    # --- meeting agenda (Team Corner → Agenda): coach / Captain / Vice Captain draft the
+    #     weekly agenda (sections saved for next time), edit the full text, then email all
+    #     parents and/or post it in #announcements.
+
+    def agenda_state(self):
+        actor = self._chat_actor()
+        if not self._chat_can_plan(actor):
+            raise ApiError(403, "Only the coach, captain and vice captain can send the agenda.")
+        ids = self._get_json("forms:index") or []
+        raw = self.store.cmd("MGET", *[PREFIX + "form:" + i for i in ids]) if ids else []
+        forms = []
+        for r in raw:
+            f = json.loads(r) if r else None
+            if f and not f.get("deleted") and self._form_open(f):
+                forms.append({"title": f["title"], "audience": f.get("audience"),
+                              "url": "https://www.mechanicalmasters67741.com/apps/fll-forms.html?f=" + f["id"]})
+        self._send(200, {"sections": self._get_json("agenda:sections"), "last": self._get_json("agenda:last"),
+                         "forms": forms, "parents": len(self._notify_emails())})
+
+    def agenda_send(self):
+        """POST {op: save | send, sections, subject, text, email, post}."""
+        actor = self._chat_actor()
+        if not self._chat_can_plan(actor):
+            raise ApiError(403, "Only the coach, captain and vice captain can send the agenda.")
+        sections = self.body.get("sections")
+        if isinstance(sections, dict):
+            clean = {k: self._chat_text(v, 4000) for k, v in sections.items()
+                     if k in AGENDA_SECTIONS and isinstance(v, str)}
+            self._set_json("agenda:sections", clean)
+        if self.body.get("op") == "save":
+            return self._send(200, {"ok": True})
+        text = self._chat_text(self.body.get("text"), 12000)
+        subject = clean_text(self.body.get("subject"), 150) or "Mechanical Masters team agenda"
+        if not text:
+            raise ApiError(400, "The agenda is empty.")
+        want_email, want_post = bool(self.body.get("email")), bool(self.body.get("post"))
+        if not (want_email or want_post):
+            raise ApiError(400, "Pick email, Team Chat, or both.")
+        out = {"ok": True}
+        if want_post:
+            ch = next((c for c in self._chat_channels() if c.get("readonly") and c.get("members") is None
+                       and not c.get("archived")), None)
+            if not ch:
+                out["post"] = {"error": "No announcements channel."}
+            else:
+                # Team Chat formatting uses *bold*; the agenda uses **bold**.
+                chat_text = re.sub(r"\*\*([^*\n]+)\*\*", r"*\1*", text)[:CHAT_MAX_TEXT * 3]
+                msg = {"ch": ch["id"], "u": actor["u"], "name": actor["name"], "role": actor["role"], "text": chat_text,
+                       "ts": int(time.time()), "reactions": {}, "id": int(self.store.cmd("INCR", PREFIX + "chat:seq"))}
+                self._chat_save(msg)
+                key = PREFIX + "chat:ch:" + ch["id"]
+                self.store.cmd("RPUSH", key, msg["id"])
+                self.store.cmd("LTRIM", key, -CHAT_KEEP, -1)
+                self.store.cmd("SET", PREFIX + "chat:last:" + ch["id"], msg["id"])
+                self._chat_bump(ch["id"])
+                try:
+                    members = {m["u"].lower() for m in self._chat_members()} - {actor["u"].lower()}
+                    self._chat_push(ch, dict(msg, text=subject), members, set(), None)
+                except Exception:
+                    pass
+                out["post"] = {"posted": True}
+        if want_email:
+            emails = self._notify_emails()
+            if not emails:
+                out["email"] = {"error": "No parent emails saved yet."}
+            else:
+                out["email"] = self._resend_batch([{"bcc": emails, "subject": subject,
+                                                    "text": re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text),
+                                                    "html": self._agenda_html(text)}])
+        self._set_json("agenda:last", {"at": int(time.time()), "by": actor["name"], "subject": subject,
+                                       "email": out.get("email"), "post": out.get("post")})
+        self._send(200, out)
+
+    @staticmethod
+    def _agenda_html(text):
+        from html import escape as E
+        lines = []
+        for line in text.split("\n"):
+            s = E(line)
+            s = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", s)
+            s = re.sub(r"(https?://[^\s<]+)", r'<a href="\1">\1</a>', s)
+            lines.append(s)
+        return ('<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.55;color:#0f172a;max-width:680px">'
+                + "<br>".join(lines) +
+                '<p style="color:#64748b;font-size:12px;margin-top:18px">Mechanical Masters #67741 &middot; '
+                '<a href="https://www.mechanicalmasters67741.com">mechanicalmasters67741.com</a> &middot; '
+                "please don&#8217;t reply to this email; contact the coach directly.</p></div>")
 
     def form_respond(self):
         """POST {id, who: self|mother|father, answers: {questionId: value}}."""
