@@ -1500,9 +1500,17 @@ footer{
   .home-page .hero,
   .home-page .section,
   .home-page footer{
-    width:min(1180px, calc(100% - 360px));
-    margin-left:300px;
+    /* Grow up to 1400px and stay centered on the page,
+       but never slide under the 300px side nav. */
+    width:min(1400px, calc(100% - 360px));
+    margin-left:max(300px, calc(50% - 700px));
     margin-right:auto;
+  }
+
+  /* Keep projects in a tidy 3-column grid (9 cards = 3 rows)
+     instead of 4 columns with one leftover card. */
+  .home-page .homepage-project-grid{
+    grid-template-columns:repeat(3, minmax(0, 1fr));
   }
 }
 
@@ -1544,8 +1552,8 @@ footer{
   .home-page .section,
   .home-page footer{
     width:min(1120px, calc(100% - 130px));
-    margin-left:105px;
-    margin-right:25px;
+    margin-left:max(105px, calc(50% - 560px));
+    margin-right:auto;
   }
 }
 
@@ -1566,7 +1574,6 @@ footer{
   }
 }
 
-```css
 /* ==========================================
    HONORS, LEADERSHIP & SERVICE PAGE
 ========================================== */
