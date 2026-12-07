@@ -2689,3 +2689,50 @@ footer{
 .honors-page .certificate-link:hover{
     border-bottom-color:var(--blue, #38bdf8);
 }
+
+
+/* ==========================================
+   SUB-PAGES WITH A LEFT SIDE NAV
+   (Projects, Publications, Academic, Honors)
+   Run content to the same right edge as the top navbar
+   (7% side padding) instead of a fixed 1060-1100px cap.
+   Very wide screens: cap at 1600px and center.
+========================================== */
+
+/* Projects page: side nav shows at 1401px+ and ends at ~265px */
+@media (min-width:1401px){
+  body:has(.project-side-nav) .projects-page{
+    width:min(1600px, calc(93% - 300px));
+    max-width:none;
+    margin-left:max(300px, calc(50% - 800px));
+    margin-right:auto;
+  }
+}
+
+/* Publications / Academic / Honors: full side nav (ends at ~274px) */
+@media (min-width:1451px){
+  .content-with-side-nav,
+  .honors-page.content-with-side-nav{
+    width:min(1600px, calc(93% - 310px));
+    max-width:none;
+    margin-left:max(310px, calc(50% - 800px));
+    margin-right:auto;
+  }
+}
+
+/* Publications / Academic / Honors: compact side nav (ends at ~236px) */
+@media (min-width:1181px) and (max-width:1450px){
+  .content-with-side-nav,
+  .honors-page.content-with-side-nav{
+    width:calc(93% - 255px);
+    max-width:none;
+    margin-left:255px;
+    margin-right:auto;
+  }
+}
+
+/* Resume page reuses .projects-page but has no side nav: keep it centered */
+body:not(:has(.project-side-nav)) .projects-page{
+  margin-left:auto;
+  margin-right:auto;
+}
