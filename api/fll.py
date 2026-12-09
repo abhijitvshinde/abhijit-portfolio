@@ -543,6 +543,7 @@ class handler(BaseHTTPRequestHandler):
                 ("POST", "create_user"): self.create_user,
                 ("POST", "reset_password"): self.reset_password,
                 ("POST", "delete_user"): self.delete_user,
+                ("POST", "suspend_user"): self.suspend_user,
                 ("GET", "user_progress"): self.user_progress,
                 ("GET", "robot"): self.get_robot,
                 ("POST", "robot"): self.save_robot,
@@ -652,6 +653,8 @@ class handler(BaseHTTPRequestHandler):
         user = self._get_json("user:" + sess.get("u", ""))
         if not user or user.get("ver") != sess.get("v"):
             raise ApiError(401, "Please log in again.")
+        if user.get("suspended"):
+            raise ApiError(401, "This account is paused for now. Please talk to your coach.")
         if role in ("coach", "mentor"):
             raise ApiError(403, "Coach only." if role == "coach" else "Mentors only.")
         return sess, user
@@ -690,6 +693,8 @@ class handler(BaseHTTPRequestHandler):
             if user:
                 _, digest = hash_password(password, user["salt"])
                 if hmac.compare_digest(digest, user["hash"]):
+                    if user.get("suspended"):
+                        raise ApiError(403, "This account is paused for now. Please talk to your coach.")
                     payload = {"u": username, "r": "kid", "v": user["ver"]}
                     reply = {"user": self._public_user(user)}
             elif mrec:
@@ -883,6 +888,7 @@ class handler(BaseHTTPRequestHandler):
                     "name": user["name"],
                     "team": user.get("team", ""),
                     "created": user.get("created"),
+                    "suspended": bool(user.get("suspended")),
                     "lastActive": int(seen) if seen else None,
                     "missions": {
                         mid: {"status": m.get("status", "new"), "updated": m.get("updated")}
@@ -937,6 +943,17 @@ class handler(BaseHTTPRequestHandler):
         user["ver"] = secrets.token_hex(4)  # logs the student out on other devices
         self._set_json("user:" + user["username"], user)
         self._send(200, {"ok": True})
+
+    def suspend_user(self):
+        """Coach: {username, suspended: true|false}. A paused student can't log in or use anything;
+        all their work is kept. Pausing also logs them out everywhere."""
+        self._require("coach")
+        user = self._target_user()
+        user["suspended"] = bool(self.body.get("suspended"))
+        if user["suspended"]:
+            user["ver"] = secrets.token_hex(4)
+        self._set_json("user:" + user["username"], user)
+        self._send(200, {"ok": True, "suspended": user["suspended"]})
 
     def delete_user(self):
         self._require("coach")
