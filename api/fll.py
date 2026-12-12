@@ -566,6 +566,7 @@ class handler(BaseHTTPRequestHandler):
                 ("POST", "team_meeting"): self.team_meeting,
                 ("POST", "team_emails"): self.team_emails,
                 ("POST", "team_email_test"): self.team_email_test,
+                ("POST", "team_family_email"): self.team_family_email,
                 ("POST", "team_reminder"): self.team_reminder,
                 ("POST", "team_email_kids"): self.team_email_kids,
                 ("POST", "team_my_email"): self.team_my_email,
@@ -1677,6 +1678,29 @@ class handler(BaseHTTPRequestHandler):
                   "date": time.strftime("%Y-%m-%d"), "start": "16:00", "end": "18:00",
                   "place": "Test only", "note": "This is a test email from Team Corner"}
         self._send(200, {"ok": True, "notified": self._notify_parents(sample, "new", "Coach", [to])})
+
+    def team_family_email(self):
+        """Coach: {kid, subject, text} emails ONLY that child's linked parent emails (private,
+        e.g. a Secret Santa pick). op=preview returns the recipients without sending."""
+        from html import escape as E
+        self._require("coach")
+        kid = str(self.body.get("kid") or "").strip().lower()
+        mapping = self._get_json("team:email_kids") or {}
+        to = sorted(e for e, k in mapping.items() if k == kid)
+        if not kid or not to:
+            raise ApiError(400, "No parent email is linked to that student yet.")
+        if self.body.get("op") == "preview":
+            return self._send(200, {"ok": True, "to": to})
+        subject = clean_text(self.body.get("subject"), 150)
+        body = self._chat_text(self.body.get("text"), 8000)
+        if not subject or not body:
+            raise ApiError(400, "Write a subject and a message.")
+        foot = "Mechanical Masters #67741 – please don't reply to this email; contact the coach directly."
+        page = ('<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#0f172a;max-width:640px">'
+                '<div style="white-space:pre-wrap">' + E(body) + '</div>'
+                '<p style="color:#64748b;font-size:12px">' + E(foot) + '</p></div>')
+        result = self._resend_batch([{"to": to, "subject": subject, "text": body + "\n\n" + foot, "html": page}])
+        self._send(200, {"ok": True, "to": to, "result": result})
 
     # --- weekly reminder email to parents: upcoming sessions, volunteer spots, and per family
     #     "can your child come?" + vacation dates. Coach previews / sends; optional weekly auto
