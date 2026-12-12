@@ -2588,7 +2588,8 @@ class handler(BaseHTTPRequestHandler):
     # --- group chats: anyone can start one with chosen people; the coach is always in it
 
     def chat_group(self):
-        """POST {op: create (name, members) | edit (id, name, members) | leave (id) | archive (id)}."""
+        """POST {op: create (name, members) | edit (id, name, members) | leave (id) | archive (id)
+        | dm (u): coach only - open (or reuse) a one-to-one conversation with u}."""
         actor = self._chat_actor()
         if actor["role"] == "kid" and actor["u"] in (self.store.cmd("SMEMBERS", PREFIX + "chat:muted") or []):
             raise ApiError(403, "The coach has paused your chat for now.")
@@ -2613,6 +2614,24 @@ class handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "Give the group a name, e.g. Robot squad.")
             return name
 
+        if op == "dm":
+            # Direct message: a two-person conversation the coach starts with one student or mentor.
+            # Students can reply but can't start DMs, so there are still no private kid-to-kid chats.
+            if actor["role"] != "coach":
+                raise ApiError(403, "Only the coach can start a direct message.")
+            who = str(self.body.get("u") or "").lower()
+            if who not in known:
+                raise ApiError(400, "Pick someone on the team.")
+            ch = next((c for c in chans if c.get("dm") and not c.get("archived") and c.get("members") == [who]), None)
+            if not ch:
+                if len([c for c in chans if not c.get("archived")]) >= CHAT_MAX_CHANNELS:
+                    raise ApiError(400, "There are too many channels. Archive old ones first.")
+                ch = {"id": secrets.token_hex(4), "name": known[who]["name"], "topic": "", "members": [who], "dm": True,
+                      "createdBy": "coach", "createdByName": "Coach", "at": int(time.time())}
+                chans.append(ch)
+                self._set_json("chat:channels", chans)
+            return self._send(200, {"ok": True, "channel": ch})
+
         if op == "create":
             mine = [c for c in chans if c.get("members") is not None and c.get("createdBy") == actor["u"] and not c.get("archived")]
             if actor["role"] != "coach" and len(mine) >= CHAT_GROUPS_PER_USER:
@@ -2627,6 +2646,8 @@ class handler(BaseHTTPRequestHandler):
             if not ch or not self._chat_sees(ch, actor):
                 raise ApiError(404, "That group doesn't exist.")
             owner = actor["role"] == "coach" or ch.get("createdBy") == actor["u"]
+            if op == "edit" and ch.get("dm"):
+                raise ApiError(400, "Direct messages can't be changed. Start a group chat instead.")
             if op == "edit":
                 if not owner:
                     raise ApiError(403, "Only the person who made the group (or the coach) can change it.")
