@@ -49,6 +49,8 @@ import urllib.request
 
 PREFIX = "fll:"
 SESSION_DAYS = 30
+LOGIN_APPROVAL_TTL = 600        # seconds a parent has to approve a student login
+LOGIN_APPROVALS_PER_HOUR = 8
 COOKIE = "fll_session"
 PBKDF2_ROUNDS = 210_000
 MAX_PROGRESS_BYTES = 60_000
@@ -533,6 +535,12 @@ class handler(BaseHTTPRequestHandler):
                 self.body = self._json_body()
             routes = {
                 ("POST", "login"): self.login,
+                ("POST", "login_poll"): self.login_poll,
+                ("POST", "team_login_approval"): self.team_login_approval,
+                ("POST", "login_cancel"): self.login_cancel,
+                ("POST", "login_approve"): self.login_approve,
+                ("GET", "login_approve_info"): self.login_approve_info,
+                ("GET", "login_qr"): self.login_qr,
                 ("POST", "logout"): self.logout,
                 ("GET", "me"): self.me,
                 ("GET", "progress"): self.get_progress,
@@ -668,6 +676,159 @@ class handler(BaseHTTPRequestHandler):
 
     # --- public
 
+    # --- parent approval for student logins: after the right password, the server emails the
+    #     child's linked parent(s) a QR code / button. The login page waits (login_poll) and only
+    #     gets its session once a parent approves on the page the QR opens (fll-approve.html).
+    #   login:pend:<pid>   the waiting login (pid is known only to the browser that logged in)
+    #   login:appr:<tok>   approval token from the email -> pid (single use)
+
+    def _send_bytes(self, body, content_type):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _device_label(self):
+        ua = self.headers.get("User-Agent") or ""
+        dev = ("iPhone" if "iPhone" in ua else "iPad" if "iPad" in ua else "Android phone/tablet" if "Android" in ua
+               else "Chromebook" if "CrOS" in ua else "Windows computer" if "Windows" in ua
+               else "Mac" if "Macintosh" in ua else "Linux computer" if "Linux" in ua else "device")
+        br = ("Edge" if "Edg/" in ua else "Chrome" if "Chrome/" in ua else "Firefox" if "Firefox/" in ua
+              else "Safari" if "Safari/" in ua else "browser")
+        return br + " on " + dev
+
+    def _start_login_approval(self, user, payload):
+        """Called by login() for a student after the right password. Emails the parents."""
+        mapping = self._get_json("team:email_kids") or {}
+        emails = [e for e, k in mapping.items() if k == user["username"]]
+        if not emails:
+            raise ApiError(403, "Before " + user["name"] + " can log in, a parent email must be linked to this account. "
+                                "Please ask the coach to add it (Team Corner → Reminders → Parent emails).")
+        rl = PREFIX + "login:rl:" + user["username"]
+        n = int(self.store.cmd("INCR", rl) or 0)
+        if n == 1:
+            self.store.cmd("EXPIRE", rl, 3600)
+        if n > LOGIN_APPROVALS_PER_HOUR:
+            raise ApiError(429, "Too many login requests for this account. Try again in an hour.")
+        pid, tok = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+        rec = {"u": user["username"], "name": user["name"], "v": payload["v"], "status": "pending",
+               "at": int(time.time()), "device": self._device_label(), "tok": tok}
+        self.store.cmd("SET", PREFIX + "login:pend:" + pid, json.dumps(rec), "EX", LOGIN_APPROVAL_TTL)
+        self.store.cmd("SET", PREFIX + "login:appr:" + tok, pid, "EX", LOGIN_APPROVAL_TTL)
+        sent = self._email_login_approval(rec, emails)
+        if "error" in sent:
+            self.store.cmd("DEL", PREFIX + "login:pend:" + pid, PREFIX + "login:appr:" + tok)
+            raise ApiError(503, "We couldn't email the parent approval right now. Please try again in a minute.")
+        self._send(200, {"pending": pid, "to": [self._mask_email(e) for e in emails], "name": user["name"],
+                         "expires": LOGIN_APPROVAL_TTL})
+
+    def _email_login_approval(self, rec, emails):
+        from html import escape as E
+        site = "https://www.mechanicalmasters67741.com"
+        link = site + "/apps/fll-approve.html?t=" + rec["tok"]
+        qr = site + "/api/fll?action=login_qr&t=" + rec["tok"]
+        when = time.strftime("%I:%M %p", time.localtime(rec["at"])).lstrip("0")
+        text = ("Someone just logged in to " + rec["name"] + "'s Mechanical Masters account (" + rec["device"] + ").\n\n"
+                "If this is " + rec["name"] + " (or you), approve it here within 10 minutes:\n" + link + "\n\n"
+                "If you didn't expect this, open the link and tap Deny, and tell the coach.\n\n"
+                "Mechanical Masters #67741 – please don't reply to this email.")
+        page = ('<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#0f172a;max-width:560px">'
+                "<h2 style=\"margin:0 0 6px\">Approve login for " + E(rec["name"]) + "?</h2>"
+                '<p style="margin:0 0 14px;color:#475569">' + E(rec["device"]) + " &middot; just now &middot; expires in 10 minutes</p>"
+                '<p>Scan this QR code with your phone camera, or tap the button:</p>'
+                '<p><img src="' + qr + '" width="220" height="220" alt="QR code to approve the login" '
+                'style="border:1px solid #e2e8f0;border-radius:8px"></p>'
+                '<p><a href="' + link + '" style="display:inline-block;padding:12px 20px;border-radius:8px;background:#a3e635;'
+                'color:#020617;text-decoration:none;font-weight:700">Approve or deny this login</a></p>'
+                '<p style="color:#64748b;font-size:13px">If you didn&#8217;t expect this, open the link and tap <b>Deny</b>, '
+                "and tell the coach. Mechanical Masters #67741 &middot; please don&#8217;t reply to this email.</p></div>")
+        return self._resend_batch([{"to": emails, "subject": "Approve login for " + rec["name"] + " – Mechanical Masters",
+                                    "text": text, "html": page}])
+
+    def team_login_approval(self):
+        """Coach: {on: bool} - require a parent's QR approval for every student login."""
+        self._require("coach")
+        on = bool(self.body.get("on"))
+        if on:
+            mapping = self._get_json("team:email_kids") or {}
+            linked = set(mapping.values())
+            missing = []
+            for k in self._team_members():
+                if k not in linked:
+                    u = self._get_json("user:" + k) or {}
+                    missing.append(u.get("name", k))
+            if missing and not self.body.get("force"):
+                raise ApiError(409, "These students have no parent email linked yet and could not log in: " +
+                               ", ".join(missing) + ". Link their parents' emails below first.")
+        self._set_json("team:login_approval", {"on": on, "at": int(time.time())})
+        self._send(200, {"ok": True, "on": on})
+
+    def login_poll(self):
+        """POST {pid}: the waiting login page asks whether a parent approved yet."""
+        pid = str(self.body.get("pid") or "")[:64]
+        key = PREFIX + "login:pend:" + pid
+        rec = self._get_json("login:pend:" + pid) if pid else None
+        if not rec:
+            raise ApiError(410, "This login request expired. Please log in again.")
+        if rec["status"] == "denied":
+            self.store.cmd("DEL", key)
+            raise ApiError(403, "A parent didn't approve this login.")
+        if rec["status"] != "approved":
+            return self._send(200, {"pending": True})
+        user = self._get_json("user:" + rec["u"])
+        if not user or user.get("ver") != rec["v"] or user.get("suspended"):
+            self.store.cmd("DEL", key)
+            raise ApiError(403, "This account changed. Please log in again.")
+        self.store.cmd("DEL", key)
+        payload = {"u": rec["u"], "r": "kid", "v": rec["v"], "exp": int(time.time()) + SESSION_DAYS * 86400}
+        self._send(200, {"user": self._public_user(user)}, cookie=self._cookie(sign(payload), SESSION_DAYS * 86400))
+
+    def login_cancel(self):
+        pid = str(self.body.get("pid") or "")[:64]
+        rec = self._get_json("login:pend:" + pid) if pid else None
+        if rec:
+            self.store.cmd("DEL", PREFIX + "login:pend:" + pid, PREFIX + "login:appr:" + rec.get("tok", ""))
+        self._send(200, {"ok": True})
+
+    def _approval(self, tok):
+        tok = str(tok or "")[:64]
+        pid = self.store.cmd("GET", PREFIX + "login:appr:" + tok) if tok else None
+        rec = self._get_json("login:pend:" + pid) if pid else None
+        if not rec or rec.get("tok") != tok:
+            raise ApiError(410, "This approval link has expired or was already used.")
+        return pid, rec
+
+    def login_approve_info(self):
+        """GET ?t=: what the parent is approving (no login needed: the emailed link is the key)."""
+        _, rec = self._approval(self.query.get("t"))
+        self._send(200, {"name": rec["name"], "device": rec["device"], "at": rec["at"], "status": rec["status"],
+                         "left": max(0, LOGIN_APPROVAL_TTL - (int(time.time()) - rec["at"]))})
+
+    def login_approve(self):
+        """POST {t, approve: true|false}: the parent's decision (link works once)."""
+        tok = self.body.get("t")
+        pid, rec = self._approval(tok)
+        rec["status"] = "approved" if self.body.get("approve") else "denied"
+        left = max(30, LOGIN_APPROVAL_TTL - (int(time.time()) - rec["at"]))
+        self.store.cmd("SET", PREFIX + "login:pend:" + pid, json.dumps(rec), "EX", left)
+        self.store.cmd("DEL", PREFIX + "login:appr:" + str(tok))
+        self._send(200, {"ok": True, "status": rec["status"], "name": rec["name"]})
+
+    def login_qr(self):
+        """GET ?t=: PNG QR code of the approval link (for the email)."""
+        tok = str(self.query.get("t") or "")[:64]
+        if not tok or not self.store.cmd("GET", PREFIX + "login:appr:" + tok):
+            raise ApiError(410, "Expired.")
+        import io
+        import segno
+        buf = io.BytesIO()
+        segno.make("https://www.mechanicalmasters67741.com/apps/fll-approve.html?t=" + tok, error="m").save(
+            buf, kind="png", scale=8, border=2)
+        self._send_bytes(buf.getvalue(), "image/png")
+
     def login(self):
         username = clean_text(self.body.get("username"), 40).lower()
         password = self.body.get("password") or ""
@@ -697,6 +858,11 @@ class handler(BaseHTTPRequestHandler):
                         raise ApiError(403, "This account is paused for now. Please talk to your coach.")
                     payload = {"u": username, "r": "kid", "v": user["ver"]}
                     reply = {"user": self._public_user(user)}
+                    # When the coach has switched it on, a parent must approve every student login
+                    # (QR code emailed to the parent).
+                    if (self._get_json("team:login_approval") or {}).get("on"):
+                        self.store.cmd("DEL", user_key)
+                        return self._start_login_approval(user, payload)
             elif mrec:
                 _, digest = hash_password(password, mrec["salt"])
                 mentor = next((m for m in self._get_json("team:mentors") or [] if m["id"] == mrec["mentorId"]), None)
@@ -1105,6 +1271,7 @@ class handler(BaseHTTPRequestHandler):
         out["parentEmails"] = self._parent_emails()
         out["emailKids"] = self._get_json("team:email_kids") or {}
         out["parentAdded"] = self._get_json("team:parent_emails_added") or []
+        out["loginApproval"] = bool((self._get_json("team:login_approval") or {}).get("on"))
         out["reminder"] = self._get_json("team:reminder") or {"weekday": -1}
         out["notifyEmails"] = self._get_json("team:notify_emails") or []
         out["canEmail"] = bool(os.environ.get("RESEND_API_KEY", "").strip())
