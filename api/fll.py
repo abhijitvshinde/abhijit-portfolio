@@ -1247,6 +1247,17 @@ class handler(BaseHTTPRequestHandler):
             out["captain"] = any(p["username"] == sess["u"] and p["area"] == "all" for p in posts)
             if out["captain"]:
                 out["canEmail"] = bool(os.environ.get("RESEND_API_KEY", "").strip())
+                # Captain / Vice Captain: read-only list of who will be away (dates + note only).
+                names = self._team_members()
+                raw = self.store.cmd("MGET", *[PREFIX + k + n for n in names for k in ("user:", "team:away:")]) if names else []
+                team_away = []
+                for i, n in enumerate(names):
+                    u_raw, w_raw = raw[2 * i], raw[2 * i + 1]
+                    away = json.loads(w_raw) if w_raw else []
+                    if u_raw and away:
+                        team_away.append({"name": json.loads(u_raw)["name"],
+                                          "away": [{"from": a["from"], "to": a["to"], "note": a.get("note", "")} for a in away]})
+                out["teamAway"] = team_away
             return self._send(200, out)
         # coach: everyone's availability and time away
         names = self._team_members()
