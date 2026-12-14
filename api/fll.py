@@ -2999,12 +2999,13 @@ class handler(BaseHTTPRequestHandler):
     def _form_sees_results(self, form, actor):
         if actor["role"] == "coach":
             return True
-        if not actor.get("canCreate"):
+        if not actor.get("canCreate") or form.get("coachOnly"):
             return False
         return form.get("byRole") != "coach" or bool(form.get("shareResults"))
 
     def _form_can_edit(self, form, actor):
-        return actor["role"] == "coach" or (actor.get("canCreate") and form.get("byRole") != "coach")
+        return actor["role"] == "coach" or (actor.get("canCreate") and form.get("byRole") != "coach"
+                                            and not form.get("coachOnly"))
 
     def _form_get(self, form_id):
         if not isinstance(form_id, str) or not ID_RE.match(form_id):
@@ -3048,7 +3049,7 @@ class handler(BaseHTTPRequestHandler):
     def _form_public(self, form, actor, counts=None):
         """What a list / fill view needs (no other people's answers)."""
         return {k: form.get(k) for k in ("id", "title", "desc", "audience", "closes", "status", "byName", "byRole",
-                                         "created", "questions", "shareResults")} | {
+                                         "created", "questions", "shareResults", "coachOnly")} | {
             "canEdit": self._form_can_edit(form, actor), "canResults": self._form_sees_results(form, actor),
             "responses": counts}
 
@@ -3133,6 +3134,11 @@ class handler(BaseHTTPRequestHandler):
                 form["shareResults"] = bool(self.body.get("shareResults"))
             if self.body.get("publish"):
                 form["status"] = "open"
+        elif op == "lock":
+            # Coach: keep a student-made form's answers (e.g. Secret Santa) to the coach only.
+            if actor["role"] != "coach":
+                raise ApiError(403, "Only the coach can lock a form's results.")
+            form["coachOnly"] = bool(self.body.get("locked"))
         elif op == "status":
             st = self.body.get("status")
             if st not in ("open", "closed", "draft"):
