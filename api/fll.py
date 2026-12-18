@@ -3329,10 +3329,11 @@ class handler(BaseHTTPRequestHandler):
 
     # --- project board (fll-projects.html): posts (team roles) and tasks with a timeline
     #
-    # Posts give a kid a title and rights: area "all" (Captain / Vice Captain) may edit tasks
-    # everywhere; "assign": True also lets them hand out area posts. Only the coach can create
-    # posts with "assign". Everyone logged in (kids, mentors, coach) can see the board;
-    # a task's assignees can always change its status.
+    # Only the coach and the Captain / Vice Captain (posts with area "all") may add, edit or
+    # delete tasks. Parents may change the status of tasks their family has ("parent:<kid>"
+    # assigned or signed up). Area posts (Innovation Lead...) are titles only. "assign": True
+    # also lets a kid hand out area posts; only the coach can create those. Everyone logged in
+    # (kids, mentors, coach) can see the board and add notes.
 
     def _pm_actor(self):
         """(role, username, display name). Mentors may look but not change anything."""
@@ -3351,8 +3352,7 @@ class handler(BaseHTTPRequestHandler):
             return {"areas": [], "all": False, "assign": False, "coach": False}
         mine = [p for p in posts if p["username"] == username]
         every = any(p["area"] == "all" for p in mine)
-        areas = sorted(PM_AREAS) if every else sorted({p["area"] for p in mine if p["area"] in PM_AREAS})
-        return {"areas": areas, "all": every, "assign": any(p.get("assign") for p in mine), "coach": False}
+        return {"areas": sorted(PM_AREAS) if every else [], "all": every, "assign": any(p.get("assign") for p in mine), "coach": False}
 
     def get_pm(self):
         role, username, name = self._pm_actor()
@@ -3381,8 +3381,7 @@ class handler(BaseHTTPRequestHandler):
 
         def need_area(area):
             if area not in rights["areas"]:
-                raise ApiError(403, "Only the coach, captains or the " + PM_AREAS.get(area, "area") +
-                               " lead can change these tasks.")
+                raise ApiError(403, "Only the coach, captain and vice captain can change tasks.")
 
         if op == "add":
             if len(tasks) >= MAX_PM_TASKS:
@@ -3405,7 +3404,7 @@ class handler(BaseHTTPRequestHandler):
             need_area(task["area"])
             tasks.remove(task)
         elif op == "note":
-            # Follow-up notes: anyone on the team can add one; you (or the leads) can delete yours.
+            # Follow-up notes: anyone on the team can add one; you (or coach / captains) can delete yours.
             notes = task.setdefault("notes", [])
             if self.body.get("remove"):
                 note_id = self._id(self.body.get("noteId"), "note")
@@ -3421,10 +3420,12 @@ class handler(BaseHTTPRequestHandler):
                     notes.pop(0)
                 notes.append({"id": secrets.token_hex(4), "u": username, "by": name, "text": text, "at": int(time.time())})
         elif op == "status":
-            # Assignees can always move their own task along (a family's task: their child's login).
-            mine = username in task.get("assignees", []) or ("parent:" + username) in task.get("assignees", [])
-            if not mine and task["area"] not in rights["areas"]:
-                raise ApiError(403, "Only the people on this task (or the leads) can change its status.")
+            # Coach / captains: any task. Parents (child's login, as Mother/Father): only tasks
+            # assigned to them or that they signed up for. Students can't.
+            family = (role == "kid" and self.body.get("parent") in ("mother", "father")
+                      and ("parent:" + username) in task.get("assignees", []))
+            if not family and task["area"] not in rights["areas"]:
+                raise ApiError(403, "Only the coach, captain, vice captain, or the parents on this task can change its status.")
             status = self.body.get("status")
             if status not in PM_STATUS:
                 raise ApiError(400, "Bad status.")
