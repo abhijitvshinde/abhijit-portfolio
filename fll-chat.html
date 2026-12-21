@@ -44,6 +44,13 @@
     .chat-pick{ display:flex; align-items:center; gap:6px; font-size:14px; padding:4px 6px; border-radius:8px; cursor:pointer; }
     .chat-pick:hover{ background:rgba(255,255,255,0.05); }
     .chat-pick small{ color:var(--muted); }
+    .chat-file{ display:flex; align-items:center; gap:10px; margin-top:6px; padding:10px 12px; border:1px solid var(--line);
+      border-radius:12px; background:rgba(255,255,255,0.04); max-width:440px; }
+    .chat-file.chip{ margin:0 0 8px; }
+    .chat-file-ic{ font-size:26px; color:#38bdf8; flex:0 0 auto; }
+    .chat-file-info{ flex:1; min-width:0; display:grid; }
+    .chat-file-info strong{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; }
+    .chat-file-info small{ color:var(--muted); font-size:12px; }
     .chat-dm-pick{ border:0; background:none; color:var(--text); font:inherit; text-align:left; }
     .chat-notify .fa-circle-check{ color:var(--fll-green); }
     .chat-poll.session{ border-color:rgba(163,230,53,0.35); max-width:560px; }
@@ -231,6 +238,6 @@
   </main>
 
   <script src="script.js"></script>
-  <script src="fll-chat.js?v=20261212a"></script>
+  <script src="fll-chat.js?v=20261220a"></script>
 </body>
 </html>

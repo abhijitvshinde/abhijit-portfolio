@@ -118,6 +118,11 @@ CHAT_PAGE = 80                # newest top-level messages sent per channel
 CHAT_KEEP = 1000              # top-level messages kept per channel
 CHAT_TTL = 365 * 86400
 CHAT_IMG_TTL = 180 * 86400
+# File attachments: sent in pieces (each request stays under the body limit), kept like photos.
+CHAT_FILE_MAX = 4 * 1024 * 1024
+CHAT_FILE_CHUNK = 180_000                # raw bytes per piece (about 240 KB as base64)
+CHAT_FILE_BLOCKED = {"exe", "bat", "cmd", "com", "msi", "scr", "ps1", "vbs", "js", "jar", "sh", "apk", "dmg",
+                     "app", "html", "htm", "svg", "hta", "lnk", "reg", "dll"}
 CHAT_POLL_MAX = 6
 CHAT_PINS_MAX = 20
 CHAT_MENTIONS_KEEP = 30
@@ -577,6 +582,9 @@ class handler(BaseHTTPRequestHandler):
                 ("GET", "chat_thread"): self.chat_thread,
                 ("GET", "chat_members"): self.chat_members,
                 ("GET", "chat_img"): self.chat_img,
+                ("GET", "chat_file"): self.chat_file,
+                ("POST", "chat_file_start"): self.chat_file_start,
+                ("POST", "chat_file_chunk"): self.chat_file_chunk,
                 ("GET", "chat_mentions"): self.chat_mentions,
                 ("GET", "chat_search"): self.chat_search,
                 ("GET", "chat_admin_state"): self.chat_admin_state,
@@ -591,6 +599,7 @@ class handler(BaseHTTPRequestHandler):
                 ("GET", "form_results"): self.form_results,
                 ("POST", "form_save"): self.form_save,
                 ("POST", "form_respond"): self.form_respond,
+                ("POST", "form_response_delete"): self.form_response_delete,
                 ("GET", "chat_push_state"): self.chat_push_state,
                 ("POST", "chat_push"): self.chat_push,
                 ("POST", "team_mentor"): self.team_mentor,
@@ -2437,6 +2446,86 @@ class handler(BaseHTTPRequestHandler):
             raise ApiError(404, "That photo is no longer available.")
         self._send(200, {"data": data})
 
+    # --- file attachments (any document type except programs / web pages)
+
+    def chat_file_start(self):
+        """POST {name, size, type}: start an upload. Returns {fid, chunks, chunkSize}."""
+        actor = self._chat_actor()
+        if actor["role"] == "kid" and actor["u"] in (self.store.cmd("SMEMBERS", PREFIX + "chat:muted") or []):
+            raise ApiError(403, "The coach has paused your chat for now.")
+        name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", clean_text(self.body.get("name"), 120)).strip(" .") or "file"
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        if ext in CHAT_FILE_BLOCKED:
+            raise ApiError(400, "For safety, ." + ext + " files can't be shared. Try a PDF, document, picture or ZIP.")
+        try:
+            size = int(self.body.get("size"))
+        except (TypeError, ValueError):
+            raise ApiError(400, "Bad file.")
+        if size <= 0:
+            raise ApiError(400, "That file is empty.")
+        if size > CHAT_FILE_MAX:
+            raise ApiError(413, "That file is too big (the limit is 4 MB).")
+        ftype = clean_text(self.body.get("type"), 100) or "application/octet-stream"
+        if not re.match(r"^[\w.+-]+/[\w.+-]+$", ftype) or "html" in ftype or "javascript" in ftype or "svg" in ftype:
+            ftype = "application/octet-stream"
+        fid = secrets.token_hex(8)
+        chunks = (size + CHAT_FILE_CHUNK - 1) // CHAT_FILE_CHUNK
+        meta = {"fid": fid, "name": name, "size": size, "type": ftype, "chunks": chunks, "u": actor["u"], "at": int(time.time())}
+        self.store.cmd("SET", PREFIX + "chat:file:" + fid, json.dumps(meta), "EX", 86400)
+        self._send(200, {"fid": fid, "chunks": chunks, "chunkSize": CHAT_FILE_CHUNK})
+
+    def _chat_file_meta(self, fid):
+        if not isinstance(fid, str) or not re.match(r"^[a-f0-9]{16}$", fid):
+            raise ApiError(400, "Bad file.")
+        meta = self._get_json("chat:file:" + fid)
+        if not meta:
+            raise ApiError(404, "That file is no longer available.")
+        return meta
+
+    def chat_file_chunk(self):
+        """POST {fid, i, data (base64)}: one piece of an upload."""
+        actor = self._chat_actor()
+        meta = self._chat_file_meta(self.body.get("fid"))
+        if meta["u"] != actor["u"] or meta.get("msg"):
+            raise ApiError(403, "That upload isn't yours.")
+        try:
+            i = int(self.body.get("i"))
+        except (TypeError, ValueError):
+            raise ApiError(400, "Bad piece.")
+        data = self.body.get("data")
+        if not (0 <= i < meta["chunks"]) or not isinstance(data, str) or not re.match(r"^[A-Za-z0-9+/=]+$", data):
+            raise ApiError(400, "Bad piece.")
+        if len(data) > (CHAT_FILE_CHUNK + 2) // 3 * 4:
+            raise ApiError(413, "Piece too big.")
+        self.store.cmd("SET", PREFIX + "chat:fc:%s:%d" % (meta["fid"], i), data, "EX", 86400)
+        self.store.cmd("SADD", PREFIX + "chat:fparts:" + meta["fid"], str(i))
+        self._send(200, {"ok": True})
+
+    def chat_file(self):
+        """GET ?id=<message id>&i=<piece>: one piece of a shared file (base64) and its details."""
+        actor = self._chat_actor()
+        msg = self._chat_msg(self.query.get("id"))
+        self._chat_channel(msg["ch"], actor)
+        f = msg.get("file")
+        if not f:
+            raise ApiError(404, "That file is no longer available.")
+        try:
+            i = int(self.query.get("i") or 0)
+        except ValueError:
+            raise ApiError(400, "Bad piece.")
+        if not 0 <= i < f["chunks"]:
+            raise ApiError(400, "Bad piece.")
+        data = self.store.cmd("GET", PREFIX + "chat:fc:%s:%d" % (f["fid"], i))
+        if not data:
+            raise ApiError(404, "That file is no longer available.")
+        self._send(200, {"data": data, "chunks": f["chunks"], "name": f["name"], "type": f["type"]})
+
+    def _chat_file_drop(self, f):
+        keys = [PREFIX + "chat:fc:%s:%d" % (f["fid"], i) for i in range(int(f.get("chunks", 0)))]
+        if keys:
+            self.store.cmd("DEL", *keys)
+        self.store.cmd("DEL", PREFIX + "chat:file:" + f["fid"], PREFIX + "chat:fparts:" + f["fid"])
+
     def chat_mentions(self):
         """GET: recent messages that @mention me."""
         actor = self._chat_actor()
@@ -2464,7 +2553,8 @@ class handler(BaseHTTPRequestHandler):
             for m in roots + self._chat_msgs(reply_ids):
                 if m.get("deleted"):
                     continue
-                hay = (m.get("text", "") + " " + (m.get("poll") or {}).get("q", "") + " " + m.get("name", "")).lower()
+                hay = (m.get("text", "") + " " + (m.get("poll") or {}).get("q", "") + " " + m.get("name", "") + " " +
+                       (m.get("file") or {}).get("name", "")).lower()
                 if all(w in hay for w in words):
                     hits.append(m)
         hits.sort(key=lambda m: -m["id"])
@@ -2483,6 +2573,14 @@ class handler(BaseHTTPRequestHandler):
         text = self._chat_text(self.body.get("text"))
         img = self.body.get("img")
         poll = self.body.get("poll")
+        fmeta = None
+        if self.body.get("file"):
+            fmeta = self._chat_file_meta((self.body.get("file") or {}).get("fid"))
+            if fmeta["u"] != actor["u"] or fmeta.get("msg"):
+                raise ApiError(403, "That upload isn't yours.")
+            got = self.store.cmd("SMEMBERS", PREFIX + "chat:fparts:" + fmeta["fid"]) or []
+            if len(set(got)) != fmeta["chunks"]:
+                raise ApiError(400, "The file didn't finish uploading. Try again.")
         parent = None
         if self.body.get("parent"):
             parent = self._chat_msg(self.body.get("parent"))
@@ -2536,9 +2634,17 @@ class handler(BaseHTTPRequestHandler):
                 if not q or len(opts) < 2:
                     raise ApiError(400, "A poll needs a question and at least 2 choices.")
                 msg["poll"] = {"q": q, "options": [{"t": o, "votes": []} for o in opts]}
-        if not (text or img or poll):
+        if fmeta:
+            msg["file"] = {k: fmeta[k] for k in ("fid", "name", "size", "type", "chunks")}
+        if not (text or img or poll or fmeta):
             raise ApiError(400, "Type a message first.")
         msg["id"] = int(self.store.cmd("INCR", PREFIX + "chat:seq"))
+        if fmeta:
+            # keep the pieces as long as photos, and mark the upload as used
+            fmeta["msg"] = msg["id"]
+            self.store.cmd("SET", PREFIX + "chat:file:" + fmeta["fid"], json.dumps(fmeta), "EX", CHAT_IMG_TTL)
+            for i in range(fmeta["chunks"]):
+                self.store.cmd("EXPIRE", PREFIX + "chat:fc:%s:%d" % (fmeta["fid"], i), CHAT_IMG_TTL)
         if img:
             self.store.cmd("SET", PREFIX + "chat:img:%d" % msg["id"], img, "EX", CHAT_IMG_TTL)
         if parent:
@@ -2605,6 +2711,8 @@ class handler(BaseHTTPRequestHandler):
             lines.append("Vote in Team Chat.")
         if msg.get("img"):
             lines += ["", "(Includes a photo – see it in Team Chat.)"]
+        if msg.get("file"):
+            lines += ["", "(Includes a file: " + msg["file"]["name"] + " – download it in Team Chat.)"]
         lines += ["", "Open Team Chat (log in with your child's FLL login): " + chat_url, "",
                   "Mechanical Masters #67741 – please don't reply to this email; contact the coach directly."]
         text = "\n".join(lines)
@@ -2813,6 +2921,8 @@ class handler(BaseHTTPRequestHandler):
             body = "\U0001F4CA " + msg["poll"]["q"]
         elif msg.get("text"):
             body = msg["text"]
+        elif msg.get("file"):
+            body = "\U0001F4CE " + msg["file"]["name"]
         else:
             body = "\U0001F4F7 Photo"
         if parent:
@@ -2834,7 +2944,7 @@ class handler(BaseHTTPRequestHandler):
             if not mine:
                 raise ApiError(403, "You can only edit your own messages.")
             text = self._chat_text(self.body.get("text"))
-            if not text and not msg.get("img") and not msg.get("poll"):
+            if not text and not msg.get("img") and not msg.get("poll") and not msg.get("file"):
                 raise ApiError(400, "Type a message, or delete it instead.")
             msg["text"] = text
             msg["edited"] = int(time.time())
@@ -2843,7 +2953,9 @@ class handler(BaseHTTPRequestHandler):
                 raise ApiError(403, "You can only delete your own messages.")
             if msg.get("img"):
                 self.store.cmd("DEL", PREFIX + "chat:img:%d" % msg["id"])
-            msg.update({"deleted": True, "text": "", "img": False, "poll": None, "reactions": {},
+            if msg.get("file"):
+                self._chat_file_drop(msg["file"])
+            msg.update({"deleted": True, "text": "", "img": False, "poll": None, "file": None, "reactions": {},
                         "deletedBy": "" if mine else actor["name"]})
         elif op == "react":
             emoji = self.body.get("emoji")
@@ -3325,7 +3437,27 @@ class handler(BaseHTTPRequestHandler):
         keys = sorted(self.store.cmd("SMEMBERS", PREFIX + "form:rs:" + form["id"]) or [])
         raw = self.store.cmd("MGET", *[PREFIX + "form:r:%s:%s" % (form["id"], k) for k in keys]) if keys else []
         responses = sorted((json.loads(r) for r in raw if r), key=lambda r: r["at"])
-        self._send(200, {"form": self._form_public(form, actor, len(responses)), "responses": responses})
+        for r in responses:
+            r["key"] = "%s|%s" % (r["u"], r["who"])
+        self._send(200, {"form": self._form_public(form, actor, len(responses)), "responses": responses,
+                         "canDelete": self._form_can_delete_response(form, actor)})
+
+    def _form_can_delete_response(self, form, actor):
+        # Coach always; Captain / Vice Captain (canCreate) on forms whose results they can see.
+        return actor["role"] == "coach" or (bool(actor.get("canCreate")) and self._form_sees_results(form, actor))
+
+    def form_response_delete(self):
+        """POST {id, key: "<username>|<self|mother|father>"}: remove one person's response."""
+        actor = self._form_actor()
+        form = self._form_get(self.body.get("id"))
+        if not self._form_can_delete_response(form, actor):
+            raise ApiError(403, "Only the coach, captain and vice captain can delete responses.")
+        key = str(self.body.get("key") or "")
+        if not re.match(r"^[a-z0-9][a-z0-9_.-]{1,23}\|(self|mother|father)$", key):
+            raise ApiError(400, "Bad response.")
+        self.store.cmd("DEL", PREFIX + "form:r:%s:%s" % (form["id"], key))
+        self.store.cmd("SREM", PREFIX + "form:rs:" + form["id"], key)
+        self._send(200, {"ok": True})
 
     # --- project board (fll-projects.html): posts (team roles) and tasks with a timeline
     #
