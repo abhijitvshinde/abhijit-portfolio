@@ -2414,14 +2414,29 @@ class handler(BaseHTTPRequestHandler):
         })
 
     def chat_channel(self):
-        """GET ?ch=<id>: the newest messages of a channel and its pinned messages."""
+        """GET ?ch=<id>: the newest messages of a channel and its pinned messages.
+        &before=<message id>: the page of messages just before that one.
+        &from=<message id>: everything from that message on (a reader who loaded older ones)."""
         actor = self._chat_actor()
         ch = self._chat_channel(self.query.get("ch"), actor)
-        ids = self.store.cmd("LRANGE", PREFIX + "chat:ch:" + ch["id"], -CHAT_PAGE, -1) or []
+        key = PREFIX + "chat:ch:" + ch["id"]
+        try:
+            before, since = int(self.query.get("before") or 0), int(self.query.get("from") or 0)
+        except ValueError:
+            raise ApiError(400, "Bad message.")
+        if before:
+            older = [i for i in self.store.cmd("LRANGE", key, 0, -1) or [] if int(i) < before]
+            return self._send(200, {"messages": self._chat_msgs(older[-CHAT_PAGE:]), "more": len(older) > CHAT_PAGE})
+        if since:
+            all_ids = self.store.cmd("LRANGE", key, 0, -1) or []
+            count = max(CHAT_PAGE, sum(1 for i in all_ids if int(i) >= since))
+        else:
+            all_ids, count = self.store.cmd("LRANGE", key, -CHAT_PAGE - 1, -1) or [], CHAT_PAGE
+        ids, more = all_ids[-count:], len(all_ids) > count
         pins = self._get_json("chat:pins:" + ch["id"]) or []
         msgs = self._chat_msgs(ids)
         pinned = self._chat_msgs(pins)
-        self._send(200, {"channel": ch, "messages": msgs, "pinned": pinned,
+        self._send(200, {"channel": ch, "messages": msgs, "pinned": pinned, "more": more,
                          "canPin": self._chat_can_pin(actor), "me": actor["u"]})
 
     def chat_thread(self):
